@@ -68,6 +68,40 @@ __device__ __forceinline__ void warp_aggregated_atomic_inc(int* histogram,
   }
 }
 
+/**
+ * @brief Warp-aggregated fetch-and-add of 1 per lane on counters[cell].
+ *
+ * Lanes sharing a cell issue ONE atomicAdd of the group size; each lane gets
+ * base + its rank among the group's lanes. The returned slots are the same
+ * set as with one atomicAdd per lane, only their assignment to lanes
+ * differs. Particles are nearly cell-sorted from the previous cycle, so a
+ * wavefront usually holds 1-2 cells and the per-lane version serialised up to
+ * 64 atomics on one address.
+ */
+__device__ __forceinline__ int warp_aggregated_atomic_fetch_inc(int* counters,
+                                                                int cell) {
+  const warp_mask_t active = __activemask();
+  const int lane = threadIdx.x & (WARP_SIZE - 1);
+  const warp_mask_t lanesBelow = (warp_mask_t(1) << lane) - 1;
+  warp_mask_t remaining = active;
+  int result = 0;
+
+  while (remaining != 0) {
+    const int leader = __ffs(remaining) - 1;
+    const int leader_cell = __shfl_sync(active, cell, leader);
+    const warp_mask_t match =
+        __ballot_sync(active, cell == leader_cell) & remaining;
+    int base = 0;
+    if (lane == leader)
+      base = atomicAdd(&counters[leader_cell], __popc(match));
+    base = __shfl_sync(active, base, leader);
+    if (cell == leader_cell && ((remaining >> lane) & 1))
+      result = base + __popc(match & lanesBelow);
+    remaining &= ~match;
+  }
+  return result;
+}
+
 // ======= Stage 1: Histogram =======
 
 static constexpr int SORT_HISTOGRAM_SHMEM_LIMIT = 1024;
@@ -418,7 +452,7 @@ __global__ void cell_sort_sorted_indices_kernel(
   for (size_t tid = blockIdx.x * blockDim.x + threadIdx.x; tid < num_to_sort;
        tid += stride) {
     int cell = compute_cell_idx(x[tid], y[tid], z[tid], grid);
-    int dest = atomicAdd(&cell_offsets[cell], 1);
+    int dest = warp_aggregated_atomic_fetch_inc(cell_offsets, cell);
     sorted_indices[tid] = static_cast<unsigned int>(dest);
   }
 }

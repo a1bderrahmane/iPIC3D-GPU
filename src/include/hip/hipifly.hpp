@@ -97,6 +97,7 @@
 // HIP __shfl_down / __shfl do not take a mask argument; drop it.
 #define __shfl_down_sync(x, y, z) __shfl_down(y, z)
 #define __shfl_sync(x, y, z) __shfl(y, z)
+#define __shfl_xor_sync(x, y, z) __shfl_xor(y, z)
 #define __ballot_sync(mask, predicate) __ballot(predicate)
 #define __activemask() __ballot(1)
 #define __popc(x) __popcll(static_cast<unsigned long long>(x))

@@ -371,77 +371,103 @@ void gpuAddscale2_3(cudaSolverType alfa, cudaSolverType beta,
 }
 
 // =========================================================================
-//  Reduction CUDA kernel – warp-shuffle + atomicAdd
+//  Reductions: deterministic two-pass (no floating-point atomics)
+//
+//  Pass 1: each block reduces its grid-stride slice and writes one partial
+//          per accumulator to d_scratch[BLAS_PARTIALS_OFFSET + j*grid + b].
+//  Pass 2: one block per accumulator sums the `grid` partials into
+//          d_scratch[j].
+//  The previous version did atomicAdd(double) from up to 1024 blocks onto
+//  one address. On gfx90a that compiles to a CAS loop (no
+//  -munsafe-fp-atomics), which serialises: ~300 us for a 0.8M-element norm
+//  against ~16 us for an element-wise kernel on the same vector. The
+//  batched kernel also kept a runtime-indexed sums[33] array, which spilled
+//  to scratch memory; it is now templated on the batch size.
+//  Results are bitwise reproducible run to run (fixed summation order).
 // =========================================================================
 
-/**
- * Generic dot-product reduction kernel.
- * Each block reduces a chunk using grid-stride loop + warp shuffle.
- * The final per-block scalar is atomically added to *d_result.
- * d_result MUST be zeroed before launch.
- */
-template <typename T>
-__global__ void k_dotReduce(const T* __restrict__ a, const T* __restrict__ b,
-                            size_t n, T* __restrict__ d_result) {
-  T sum = 0.0;
-  for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n;
-       i += (size_t)blockDim.x * gridDim.x) {
-    sum += a[i] * b[i];
-  }
+static constexpr int REDUCE_MAX_GRID = 1024;
+static_assert(BLAS_SCRATCH_DOUBLES >=
+                  BLAS_PARTIALS_OFFSET + REDUCE_MAX_GRID * BLAS_MAX_BATCH,
+              "BLAS scratch too small for partials");
 
-  // Warp-level reduction
-  sum = warp_reduce_sum(sum);
-
-  // First lane of each warp writes to shared memory
-  __shared__ T warpSums[MAX_WARPS];
-  int lane = threadIdx.x % WARP_SIZE;
-  int warpId = threadIdx.x / WARP_SIZE;
-  if (lane == 0)
-    warpSums[warpId] = sum;
-  __syncthreads();
-
-  // First warp reduces warp sums
-  if (warpId == 0) {
-    sum = (lane < MAX_WARPS) ? warpSums[lane] : 0.0;
-    sum = warp_reduce_sum(sum);
-    if (lane == 0)
-      atomicAdd(d_result, sum);
-  }
+static inline int reduceGridSize(size_t n) {
+  int blocks = (int)divCeil(n, BLAS_BLOCK);
+  return (blocks > REDUCE_MAX_GRID) ? REDUCE_MAX_GRID : blocks;
 }
 
-/** Same structure but computes norm2 (a[i]*a[i]). */
+// Block-wide sum; result valid in thread 0.
+template <typename T> __device__ __forceinline__ T blockReduceSum(T v) {
+  __shared__ T warpSums[MAX_WARPS];
+  v = warp_reduce_sum(v);
+  const int lane = threadIdx.x % WARP_SIZE, warpId = threadIdx.x / WARP_SIZE;
+  __syncthreads(); // warpSums may be reused by consecutive calls
+  if (lane == 0)
+    warpSums[warpId] = v;
+  __syncthreads();
+  if (warpId == 0) {
+    v = (lane < MAX_WARPS) ? warpSums[lane] : T(0);
+    v = warp_reduce_sum(v);
+  }
+  return v;
+}
+
+// Pass 2: blockIdx.x = accumulator index j.
 template <typename T>
-__global__ void k_norm2Reduce(const T* __restrict__ a, size_t n,
-                              T* __restrict__ d_result) {
-  T sum = 0.0;
+__global__ void k_reduceFinal(const T* __restrict__ partials, int nPartials,
+                              T* __restrict__ out) {
+  const int j = blockIdx.x;
+  T sum = 0;
+  for (int b = threadIdx.x; b < nPartials; b += blockDim.x)
+    sum += partials[(size_t)j * nPartials + b];
+  sum = blockReduceSum(sum);
+  if (threadIdx.x == 0)
+    out[j] = sum;
+}
+
+template <typename T>
+__global__ void k_dotPartial(const T* __restrict__ a, const T* __restrict__ b,
+                             size_t n, T* __restrict__ partials) {
+  T sum = 0;
+  for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n;
+       i += (size_t)blockDim.x * gridDim.x)
+    sum += a[i] * b[i];
+  sum = blockReduceSum(sum);
+  if (threadIdx.x == 0)
+    partials[blockIdx.x] = sum;
+}
+
+template <typename T>
+__global__ void k_norm2Partial(const T* __restrict__ a, size_t n,
+                               T* __restrict__ partials) {
+  T sum = 0;
   for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n;
        i += (size_t)blockDim.x * gridDim.x) {
     T v = a[i];
     sum += v * v;
   }
-
-  sum = warp_reduce_sum(sum);
-
-  __shared__ T warpSums[MAX_WARPS];
-  int lane = threadIdx.x % WARP_SIZE;
-  int warpId = threadIdx.x / WARP_SIZE;
-  if (lane == 0)
-    warpSums[warpId] = sum;
-  __syncthreads();
-
-  if (warpId == 0) {
-    sum = (lane < MAX_WARPS) ? warpSums[lane] : 0.0;
-    sum = warp_reduce_sum(sum);
-    if (lane == 0)
-      atomicAdd(d_result, sum);
-  }
+  sum = blockReduceSum(sum);
+  if (threadIdx.x == 0)
+    partials[blockIdx.x] = sum;
 }
 
-// ---- grid size limiter for reductions (avoid excessive blocks) ----
-static inline int reduceGridSize(size_t n) {
-  int blocks = (int)divCeil(n, BLAS_BLOCK);
-  // Cap at 1024 blocks – grid-stride loop handles the rest
-  return (blocks > 1024) ? 1024 : blocks;
+// Writes the reduced scalar to d_scratch[0].
+static void launchDotOrNorm(const cudaSolverType* a, const cudaSolverType* b,
+                            size_t n, cudaSolverType* d_scratch,
+                            cudaStream_t stream) {
+  if (n == 0) {
+    cudaErrChk(cudaMemsetAsync(d_scratch, 0, sizeof(cudaSolverType), stream));
+    return;
+  }
+  const int grid = reduceGridSize(n);
+  cudaSolverType* partials = d_scratch + BLAS_PARTIALS_OFFSET;
+  if (b)
+    k_dotPartial<<<grid, BLAS_BLOCK, 0, stream>>>(a, b, n, partials);
+  else
+    k_norm2Partial<<<grid, BLAS_BLOCK, 0, stream>>>(a, n, partials);
+  cudaErrChk(cudaGetLastError());
+  k_reduceFinal<<<1, BLAS_BLOCK, 0, stream>>>(partials, grid, d_scratch);
+  cudaErrChk(cudaGetLastError());
 }
 
 // =========================================================================
@@ -451,12 +477,7 @@ static inline int reduceGridSize(size_t n) {
 cudaSolverType gpuDot(const cudaSolverType* a, const cudaSolverType* b,
                       size_t n, cudaSolverType* d_scratch,
                       cudaStream_t stream) {
-  cudaErrChk(cudaMemsetAsync(d_scratch, 0, sizeof(cudaSolverType), stream));
-  if (n > 0) {
-    k_dotReduce<<<reduceGridSize(n), BLAS_BLOCK, 0, stream>>>(a, b, n,
-                                                              d_scratch);
-    cudaErrChk(cudaGetLastError());
-  }
+  launchDotOrNorm(a, b, n, d_scratch, stream);
   cudaSolverType result;
   cudaErrChk(cudaMemcpyAsync(&result, d_scratch, sizeof(cudaSolverType),
                              cudaMemcpyDeviceToHost, stream));
@@ -466,12 +487,7 @@ cudaSolverType gpuDot(const cudaSolverType* a, const cudaSolverType* b,
 
 cudaSolverType gpuNorm2(const cudaSolverType* a, size_t n,
                         cudaSolverType* d_scratch, cudaStream_t stream) {
-  cudaErrChk(cudaMemsetAsync(d_scratch, 0, sizeof(cudaSolverType), stream));
-  if (n > 0) {
-    k_norm2Reduce<<<reduceGridSize(n), BLAS_BLOCK, 0, stream>>>(a, n,
-                                                                d_scratch);
-    cudaErrChk(cudaGetLastError());
-  }
+  launchDotOrNorm(a, nullptr, n, d_scratch, stream);
   cudaSolverType result;
   cudaErrChk(cudaMemcpyAsync(&result, d_scratch, sizeof(cudaSolverType),
                              cudaMemcpyDeviceToHost, stream));
@@ -484,12 +500,7 @@ cudaSolverType gpuNorm2(const cudaSolverType* a, size_t n,
 void gpuNorm2_async(const cudaSolverType* a, size_t n,
                     cudaSolverType* d_scratch, cudaSolverType* h_result,
                     cudaStream_t stream) {
-  cudaErrChk(cudaMemsetAsync(d_scratch, 0, sizeof(cudaSolverType), stream));
-  if (n > 0) {
-    k_norm2Reduce<<<reduceGridSize(n), BLAS_BLOCK, 0, stream>>>(a, n,
-                                                                d_scratch);
-    cudaErrChk(cudaGetLastError());
-  }
+  launchDotOrNorm(a, nullptr, n, d_scratch, stream);
   cudaErrChk(cudaMemcpyAsync(h_result, d_scratch, sizeof(cudaSolverType),
                              cudaMemcpyDeviceToHost, stream));
 }
@@ -497,100 +508,85 @@ void gpuNorm2_async(const cudaSolverType* a, size_t n,
 void gpuDot_async(const cudaSolverType* a, const cudaSolverType* b, size_t n,
                   cudaSolverType* d_scratch, cudaSolverType* h_result,
                   cudaStream_t stream) {
-  cudaErrChk(cudaMemsetAsync(d_scratch, 0, sizeof(cudaSolverType), stream));
-  if (n > 0) {
-    k_dotReduce<<<reduceGridSize(n), BLAS_BLOCK, 0, stream>>>(a, b, n,
-                                                              d_scratch);
-    cudaErrChk(cudaGetLastError());
-  }
+  launchDotOrNorm(a, b, n, d_scratch, stream);
   cudaErrChk(cudaMemcpyAsync(h_result, d_scratch, sizeof(cudaSolverType),
                              cudaMemcpyDeviceToHost, stream));
 }
 
 // =========================================================================
 //  Batched dot+norm kernel for GMRES Arnoldi
+//  d_out[0..k] = dot(w, V[j]), d_out[k+1] = norm2(w).
+//  TOTAL = k+2 is a template parameter so the accumulators stay in registers.
 // =========================================================================
 
-/**
- * Fused kernel: compute (k+1) dot products dot(w, V[j]) for j=0..k
- * AND norm2(w) simultaneously.  Uses grid-stride loop.
- *
- * d_out must have k+2 doubles, zeroed before launch.
- * V[j] starts at V_base + j*stride.
- *
- * Template-free: runtime loop over j values.  k is small (~20) so the
- * overhead of the inner loop is negligible.
- */
-template <typename T>
-__global__ void k_batchedDotNorm(const T* __restrict__ w,
-                                 const T* __restrict__ V_base, size_t stride,
-                                 int kp1, size_t n, T* __restrict__ d_out) {
-  // kp1 = k+1 (number of dot products). d_out has kp1+1 entries.
-  // d_out[0..kp1-1] = dot(w, V[j]), d_out[kp1] = norm2(w).
-
-  // Each thread accumulates kp1+1 partial sums.
-  // Use stack-allocated array up to a compile-time max.
-  constexpr int MAX_BATCH = 32;
-  T sums[MAX_BATCH + 1]; // +1 for norm2
-  int total = kp1 + 1;
-  if (total > MAX_BATCH + 1)
-    total = MAX_BATCH + 1; // safety clamp
-  for (int j = 0; j < total; j++)
-    sums[j] = 0.0;
-
+template <typename T, int TOTAL>
+__global__ void k_batchedDotNormPartial(const T* __restrict__ w,
+                                        const T* __restrict__ V_base,
+                                        size_t stride, size_t n,
+                                        T* __restrict__ partials) {
+  constexpr int KP1 = TOTAL - 1;
+  T sums[TOTAL];
+#pragma unroll
+  for (int j = 0; j < TOTAL; j++)
+    sums[j] = 0;
   for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n;
        i += (size_t)blockDim.x * gridDim.x) {
-    T wi = w[i];
-    for (int j = 0; j < kp1; j++)
+    const T wi = w[i];
+#pragma unroll
+    for (int j = 0; j < KP1; j++)
       sums[j] += wi * V_base[j * stride + i];
-    sums[kp1] += wi * wi;
+    sums[KP1] += wi * wi;
   }
-
-  // Warp-level reduction for ALL accumulators
-  for (int j = 0; j < total; j++) {
-    sums[j] = warp_reduce_sum(sums[j]);
+#pragma unroll
+  for (int j = 0; j < TOTAL; j++) {
+    T v = blockReduceSum(sums[j]);
+    if (threadIdx.x == 0)
+      partials[(size_t)j * gridDim.x + blockIdx.x] = v;
   }
+}
 
-  // Per-warp partial sums to shared memory
-  extern __shared__ T smem[]; // MAX_WARPS * total
-  int lane = threadIdx.x % WARP_SIZE;
-  int warpId = threadIdx.x / WARP_SIZE;
-
-  if (lane == 0) {
-    for (int j = 0; j < total; j++)
-      smem[warpId * total + j] = sums[j];
-  }
-  __syncthreads();
-
-  // First warp reduces across warps
-  if (warpId == 0) {
-    for (int j = 0; j < total; j++) {
-      T val = (lane < MAX_WARPS) ? smem[lane * total + j] : 0.0;
-      val = warp_reduce_sum(val);
-      if (lane == 0)
-        atomicAdd(&d_out[j], val);
-    }
-  }
+template <int TOTAL>
+static void launchBatched(const cudaSolverType* w, const cudaSolverType* V,
+                          size_t stride, size_t n, int grid,
+                          cudaSolverType* partials, cudaStream_t stream) {
+  k_batchedDotNormPartial<cudaSolverType, TOTAL>
+      <<<grid, BLAS_BLOCK, 0, stream>>>(w, V, stride, n, partials);
 }
 
 void gpuBatchedDotNorm(const cudaSolverType* w, const cudaSolverType* V_base,
                        size_t stride, int k, size_t n, cudaSolverType* d_out,
                        cudaStream_t stream) {
-  int kp1 = k + 1;     // number of dot products
-  int total = kp1 + 1; // +1 for norm2
-
-  // Zero the output array
-  cudaErrChk(cudaMemsetAsync(d_out, 0, total * sizeof(cudaSolverType), stream));
-
-  if (n == 0)
+  const int total = k + 2; // k+1 dots + norm2
+  if (total > BLAS_MAX_BATCH) {
+    fprintf(stderr, "gpuBatchedDotNorm: k=%d exceeds BLAS_MAX_BATCH\n", k);
+    abort();
+  }
+  if (n == 0) {
+    cudaErrChk(
+        cudaMemsetAsync(d_out, 0, total * sizeof(cudaSolverType), stream));
     return;
-
-  int grid = reduceGridSize(n);
-  // Shared memory: MAX_WARPS * total doubles
-  size_t smemBytes = MAX_WARPS * total * sizeof(cudaSolverType);
-
-  k_batchedDotNorm<<<grid, BLAS_BLOCK, smemBytes, stream>>>(w, V_base, stride,
-                                                            kp1, n, d_out);
+  }
+  const int grid = reduceGridSize(n);
+  cudaSolverType* partials = d_out + BLAS_PARTIALS_OFFSET;
+  switch (total) {
+#define IPIC3D_BATCH_CASE(N)                                                   \
+  case N:                                                                      \
+    launchBatched<N>(w, V_base, stride, n, grid, partials, stream);            \
+    break;
+    IPIC3D_BATCH_CASE(2) IPIC3D_BATCH_CASE(3) IPIC3D_BATCH_CASE(4)
+    IPIC3D_BATCH_CASE(5) IPIC3D_BATCH_CASE(6) IPIC3D_BATCH_CASE(7)
+    IPIC3D_BATCH_CASE(8) IPIC3D_BATCH_CASE(9) IPIC3D_BATCH_CASE(10)
+    IPIC3D_BATCH_CASE(11) IPIC3D_BATCH_CASE(12) IPIC3D_BATCH_CASE(13)
+    IPIC3D_BATCH_CASE(14) IPIC3D_BATCH_CASE(15) IPIC3D_BATCH_CASE(16)
+    IPIC3D_BATCH_CASE(17) IPIC3D_BATCH_CASE(18) IPIC3D_BATCH_CASE(19)
+    IPIC3D_BATCH_CASE(20) IPIC3D_BATCH_CASE(21) IPIC3D_BATCH_CASE(22)
+#undef IPIC3D_BATCH_CASE
+  default:
+    fprintf(stderr, "gpuBatchedDotNorm: unsupported batch %d\n", total);
+    abort();
+  }
+  cudaErrChk(cudaGetLastError());
+  k_reduceFinal<<<total, BLAS_BLOCK, 0, stream>>>(partials, grid, d_out);
   cudaErrChk(cudaGetLastError());
 }
 
@@ -751,7 +747,7 @@ void gpuSolver2Phys1(cudaSolverType* d_phys, const cudaSolverType* d_solver,
 // =========================================================================
 
 void gpuBlasAllocScratch(cudaSolverType** d_scratch) {
-  cudaErrChk(cudaMalloc(d_scratch, sizeof(cudaSolverType)));
+  cudaErrChk(cudaMalloc(d_scratch, BLAS_SCRATCH_DOUBLES * sizeof(cudaSolverType)));
 }
 
 void gpuBlasFreeScratch(cudaSolverType* d_scratch) {

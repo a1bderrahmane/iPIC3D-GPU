@@ -390,8 +390,10 @@ void EMfields3D::gpuSolverAllocate() {
   // ---- BLAS reduction scratch ----
   // Need (m+2) doubles for gpuBatchedDotNorm in GMRES (m=20 → 22 doubles).
   // Also used as 1-double scratch for individual gpuDot/gpuNorm2 calls.
+  // Plus per-block partials for the two-pass reductions (GPUBlas.cuh).
+  static_assert(GMRES_M + 2 <= BLAS_MAX_BATCH, "BLAS_MAX_BATCH < GMRES_M + 2");
   cudaErrChk(
-      cudaMalloc(&d_blasScratch, (GMRES_M + 2) * sizeof(cudaSolverType)));
+      cudaMalloc(&d_blasScratch, BLAS_SCRATCH_DOUBLES * sizeof(cudaSolverType)));
 
   // ---- Pinned host buffers for GMRES reductions ----
   cudaErrChk(cudaHostAlloc(&h_gmresReduceLocal,
@@ -431,7 +433,23 @@ void EMfields3D::gpuSolverAllocate() {
   d_chebTmp = nullptr;
   chebAlloc = 0;
 
-  cudaErrChk(cudaStreamCreateWithFlags(&solverStream_, cudaStreamNonBlocking));
+  // IPIC3D_SOLVER_STREAM_PRIORITY=high puts the field-solver stream in the
+  // highest-priority class. On AMD, streams of the same priority share a few
+  // hardware queues round-robin, so the solver otherwise sits in a queue with
+  // a species' moment/mover stream and waits behind its kernels.
+  {
+    const char* prio = getenv("IPIC3D_SOLVER_STREAM_PRIORITY");
+    if (prio && std::string(prio) == "high") {
+      int leastPriority = 0, greatestPriority = 0;
+      cudaErrChk(
+          cudaDeviceGetStreamPriorityRange(&leastPriority, &greatestPriority));
+      cudaErrChk(cudaStreamCreateWithPriority(
+          &solverStream_, cudaStreamNonBlocking, greatestPriority));
+    } else {
+      cudaErrChk(
+          cudaStreamCreateWithFlags(&solverStream_, cudaStreamNonBlocking));
+    }
+  }
 
   gpuAllocateHaloBuffers();
   #if defined(CUDA_GRAPH) && defined(USE_NCCL)
@@ -877,7 +895,7 @@ void EMfields3D::gpuPerfectConductorLeft(GPUFieldArray3& imX,
       d_Jyh.devPtr(), d_Jzh.devPtr(), d_Bxn.devPtr(), d_Byn.devPtr(),
       d_Bzn.devPtr(), d_Bx_ext.devPtr(), d_By_ext.devPtr(), d_Bz_ext.devPtr(),
       d_rhons.devPtr(), d_qom, ns, dt, c, th, FourPI, delt, nxn, nyn, nzn, dir,
-      solverStream_);
+      solverStream_, imageLinearOnly_ ? 0.0 : 1.0);
 }
 
 void EMfields3D::gpuPerfectConductorRight(
@@ -889,7 +907,7 @@ void EMfields3D::gpuPerfectConductorRight(
       d_Jyh.devPtr(), d_Jzh.devPtr(), d_Bxn.devPtr(), d_Byn.devPtr(),
       d_Bzn.devPtr(), d_Bx_ext.devPtr(), d_By_ext.devPtr(), d_Bz_ext.devPtr(),
       d_rhons.devPtr(), d_qom, ns, dt, c, th, FourPI, delt, nxn, nyn, nzn, dir,
-      solverStream_);
+      solverStream_, imageLinearOnly_ ? 0.0 : 1.0);
 }
 
 // =========================================================================
@@ -1608,7 +1626,10 @@ gpuGMRES_impl(EMfields3D* field,
               cudaSolverType* g,  // [mp1]
               cudaSolverType* cs, // [m]
               cudaSolverType* sn, // [m]
-              cudaSolverType* y)  // [mp1]
+              cudaSolverType* y,  // [mp1]
+              // Non-null: set true around Arnoldi images so the operator
+              // applies only its linear part (see imageLinearOnly_).
+              bool* linearFlag = nullptr)
 {
   const int mp1 = m + 1;
   const size_t requiredV = static_cast<size_t>(mp1) * n;
@@ -1667,8 +1688,14 @@ gpuGMRES_impl(EMfields3D* field,
 
     for (int k = 0; k < m; k++)
     {
-      // w = A * V[k]
+      // w = A * V[k]  (linear part only when linearFlag is set: the
+      // conductor rows of A are affine, and an Arnoldi basis built on the
+      // affine map makes the Givens estimate miss the true residual)
+      if (linearFlag)
+        *linearFlag = true;
       (field->*GpuImage)(d_gmresW, d_gmresV + (size_t)k * n);
+      if (linearFlag)
+        *linearFlag = false;
 
       // ---- Batched Arnoldi: fuse all k+1 dot products + norm² ----
       // ONE kernel launch → ONE async D→H copy → ONE sync → ONE MPI_Allreduce
@@ -2330,7 +2357,8 @@ void EMfields3D::gpuCalculateE(int cycle) {
                   d_gmresV, d_gmresW, gmresVAlloc,
                   fieldcomm, solverStream_,
                   h_gmresReduceLocal, h_gmresReduceGlobal,
-                  h_gmresH, h_gmresG, h_gmresCS, h_gmresSN, h_gmresY);
+                  h_gmresH, h_gmresG, h_gmresCS, h_gmresSN, h_gmresY,
+                  gpuLinearArnoldiFlag());
 #else
     gpuGMRES_impl(this, &EMfields3D::gpuMaxwellImage,
                   d_xkrylovMaxwell.devPtr(), nMaxwell,
@@ -2340,7 +2368,8 @@ void EMfields3D::gpuCalculateE(int cycle) {
                   d_gmresV, d_gmresW, gmresVAlloc,
                   fieldcomm, solverStream_,
                   h_gmresReduceLocal, h_gmresReduceGlobal,
-                  h_gmresH, h_gmresG, h_gmresCS, h_gmresSN, h_gmresY);
+                  h_gmresH, h_gmresG, h_gmresCS, h_gmresSN, h_gmresY,
+                  gpuLinearArnoldiFlag());
 #endif
   }
   // Krylov → physical: Exth, Eyth, Ezth
@@ -2468,57 +2497,8 @@ void EMfields3D::gpuCalculateB(int cycle) {
   // Communicate center B ghost cells (batched: 3 fields in 1 MPI round)
 #ifdef HALO_OVERLAP
   {
-    // C2N at node (i,j,k) reads centers (i-1..i, j-1..j, k-1..k).
-    // Start with the halo-independent core, then exclude every node whose
-    // stencil can intersect a center layer modified after the halo exchange.
-    int safeILo = 2, safeIHi = nxn - 3;
-    int safeJLo = 2, safeJHi = nyn - 3;
-    int safeKLo = 2, safeKHi = nzn - 3;
-
-    if (vct->getXleft_neighbor() == MPI_PROC_NULL && bcEMfaceXleft == 2 &&
-        nxc > 10)
-      safeILo = std::max(safeILo, n_layers_sal + 2);
-    if (vct->getXright_neighbor() == MPI_PROC_NULL && bcEMfaceXright == 2 &&
-        nxc > 10)
-      safeIHi = std::min(safeIHi, nxn - n_layers_sal - 3);
-    if (vct->getYleft_neighbor() == MPI_PROC_NULL && bcEMfaceYleft == 2 &&
-        nyc > 10)
-      safeJLo = std::max(safeJLo, n_layers_sal + 2);
-    if (vct->getYright_neighbor() == MPI_PROC_NULL && bcEMfaceYright == 2 &&
-        nyc > 10)
-      safeJHi = std::min(safeJHi, nyn - n_layers_sal - 3);
-    if (vct->getZleft_neighbor() == MPI_PROC_NULL && bcEMfaceZleft == 2 &&
-        nzc > 10)
-      safeKLo = std::max(safeKLo, n_layers_sal + 2);
-    if (vct->getZright_neighbor() == MPI_PROC_NULL && bcEMfaceZright == 2 &&
-        nzc > 10)
-      safeKHi = std::min(safeKHi, nzn - n_layers_sal - 3);
-
-    // The case-specific fixes do not modify all three components to the same
-    // depth.  Preserve a separate Y-safe box per component so work that is
-    // genuinely independent is not needlessly delayed:
-    //   GEM:       Bx/Bz change on 3 layers, By only on the ghost layer.
-    //   ForceFree: Bz changes on 3 layers, Bx/By only on the ghost layer.
-    int bxSafeJLo = safeJLo, bxSafeJHi = safeJHi;
-    int bySafeJLo = safeJLo, bySafeJHi = safeJHi;
-    int bzSafeJLo = safeJLo, bzSafeJHi = safeJHi;
-    const bool lowYPhysical = vct->getYleft_neighbor() == MPI_PROC_NULL;
-    const bool highYPhysical = vct->getYright_neighbor() == MPI_PROC_NULL;
-    if (isGemCase) {
-      if (lowYPhysical) {
-        bxSafeJLo = std::max(bxSafeJLo, 4);
-        bzSafeJLo = std::max(bzSafeJLo, 4);
-      }
-      if (highYPhysical) {
-        bxSafeJHi = std::min(bxSafeJHi, nyn - 5);
-        bzSafeJHi = std::min(bzSafeJHi, nyn - 5);
-      }
-    } else if (isForceFreeCase) {
-      if (lowYPhysical)
-        bzSafeJLo = std::max(bzSafeJLo, 4);
-      if (highYPhysical)
-        bzSafeJHi = std::min(bzSafeJHi, nyn - 5);
-    }
+    GpuNodeBox box[3];
+    gpuBSafeBoxes(box);
 
     cudaSolverType* bptrs[3] = {d_Bxc.devPtr(), d_Byc.devPtr(), d_Bzc.devPtr()};
     gpuBatchedHaloBeginExchange(bptrs, 3, nxc, nyc, nzc, true, false, false,
@@ -2526,15 +2506,15 @@ void EMfields3D::gpuCalculateB(int cycle) {
 
     // This safe core reads neither in-flight halo cells nor center layers that
     // the open/SAL or case-specific fixups below will change.
-    gpuInterpC2N_range(d_Bxn.devPtr(), d_Bxc.devPtr(), nxn, nyn, nzn, safeILo,
-                       safeIHi, bxSafeJLo, bxSafeJHi, safeKLo, safeKHi,
-                       solverStream_);
-    gpuInterpC2N_range(d_Byn.devPtr(), d_Byc.devPtr(), nxn, nyn, nzn, safeILo,
-                       safeIHi, bySafeJLo, bySafeJHi, safeKLo, safeKHi,
-                       solverStream_);
-    gpuInterpC2N_range(d_Bzn.devPtr(), d_Bzc.devPtr(), nxn, nyn, nzn, safeILo,
-                       safeIHi, bzSafeJLo, bzSafeJHi, safeKLo, safeKHi,
-                       solverStream_);
+    gpuInterpC2N_range(d_Bxn.devPtr(), d_Bxc.devPtr(), nxn, nyn, nzn,
+                       box[0].iLo, box[0].iHi, box[0].jLo, box[0].jHi,
+                       box[0].kLo, box[0].kHi, solverStream_);
+    gpuInterpC2N_range(d_Byn.devPtr(), d_Byc.devPtr(), nxn, nyn, nzn,
+                       box[1].iLo, box[1].iHi, box[1].jLo, box[1].jHi,
+                       box[1].kLo, box[1].kHi, solverStream_);
+    gpuInterpC2N_range(d_Bzn.devPtr(), d_Bzc.devPtr(), nxn, nyn, nzn,
+                       box[2].iLo, box[2].iHi, box[2].jLo, box[2].jHi,
+                       box[2].kLo, box[2].kHi, solverStream_);
 
     gpuBatchedHaloEndExchange();
 
@@ -2560,14 +2540,17 @@ void EMfields3D::gpuCalculateB(int cycle) {
     // center-B fixup are visible.  The range and complement phases are
     // disjoint and together cover the same domain as a full gpuInterpC2N call.
     gpuInterpC2N_complement(d_Bxn.devPtr(), d_Bxc.devPtr(), nxn, nyn, nzn,
-                            safeILo, safeIHi, bxSafeJLo, bxSafeJHi, safeKLo,
-                            safeKHi, solverStream_);
+                            box[0].iLo, box[0].iHi, box[0].jLo,
+                            box[0].jHi, box[0].kLo, box[0].kHi,
+                            solverStream_);
     gpuInterpC2N_complement(d_Byn.devPtr(), d_Byc.devPtr(), nxn, nyn, nzn,
-                            safeILo, safeIHi, bySafeJLo, bySafeJHi, safeKLo,
-                            safeKHi, solverStream_);
+                            box[1].iLo, box[1].iHi, box[1].jLo,
+                            box[1].jHi, box[1].kLo, box[1].kHi,
+                            solverStream_);
     gpuInterpC2N_complement(d_Bzn.devPtr(), d_Bzc.devPtr(), nxn, nyn, nzn,
-                            safeILo, safeIHi, bzSafeJLo, bzSafeJHi, safeKLo,
-                            safeKHi, solverStream_);
+                            box[2].iLo, box[2].iHi, box[2].jLo,
+                            box[2].jHi, box[2].kLo, box[2].kHi,
+                            solverStream_);
   }
 #else
   gpuCommunicateCenterBC_3mixed(nxc, nyc, nzc, d_Bxc, col->bcBx, d_Byc,
@@ -3606,3 +3589,136 @@ void EMfields3D::gpuApplyDivBCleaning() {
 
 #endif // GPU_SOLVER
 
+
+// =========================================================================
+//  Test-only field dump (IPIC3D_FIELD_DUMP=<prefix>, IPIC3D_FIELD_DUMP_EVERY=n)
+// =========================================================================
+void EMfields3D::gpuDumpFieldsForComparison(int cycle) {
+  static const char* prefix = getenv("IPIC3D_FIELD_DUMP");
+  if (!prefix || !*prefix || cycle < 0) return;
+  static int every = getenv("IPIC3D_FIELD_DUMP_EVERY") ? atoi(getenv("IPIC3D_FIELD_DUMP_EVERY")) : 1;
+  if (every <= 0 || (cycle + 1) % every != 0) return;
+  cudaErrChk(cudaDeviceSynchronize());
+  struct F { const char* n; GPUFieldArray3* a; } fs[] = {
+      {"Ex", &d_Ex}, {"Ey", &d_Ey}, {"Ez", &d_Ez},
+      {"Bxn", &d_Bxn}, {"Byn", &d_Byn}, {"Bzn", &d_Bzn},
+      {"Bxc", &d_Bxc}, {"Byc", &d_Byc}, {"Bzc", &d_Bzc},
+      {"Jxh", &d_Jxh}, {"Jyh", &d_Jyh}, {"Jzh", &d_Jzh}, {"rhoh", &d_rhoh}};
+  const int rank = get_vct().getCartesian_rank();
+  char fn[1024];
+  snprintf(fn, sizeof fn, "%s_c%04d_r%04d.bin", prefix, cycle, rank);
+  FILE* fp = fopen(fn, "wb");
+  if (!fp) return;
+  std::vector<cudaSolverType> h;
+  for (auto& f : fs) {
+    size_t n = f.a->dim1() * f.a->dim2() * f.a->dim3();
+    char hdr[64] = {0};
+    snprintf(hdr, sizeof hdr, "%s %zu %zu %zu", f.n, f.a->dim1(), f.a->dim2(), f.a->dim3());
+    fwrite(hdr, 1, sizeof hdr, fp);
+    h.resize(n);
+    if (n) cudaErrChk(cudaMemcpy(h.data(), f.a->devPtr(), n * sizeof(cudaSolverType), cudaMemcpyDeviceToHost));
+    fwrite(h.data(), sizeof(cudaSolverType), n, fp);
+  }
+  fclose(fp);
+}
+
+// =========================================================================
+//  Safe node boxes for the overlapped center-to-node B interpolation.
+//  Shared by the eager and graph CalculateB so they cannot drift apart.
+// =========================================================================
+void EMfields3D::gpuBSafeBoxes(GpuNodeBox box[3]) const {
+  const VirtualTopology3D* vct = &get_vct();
+  const string& simCase = get_col().getCase();
+  const bool isGemCase = simCase == "GEM" || simCase == "GEMnoPert" ||
+                         simCase == "GEMDoubleHarris";
+  const bool isForceFreeCase = simCase == "ForceFree";
+  // C2N at node (i,j,k) reads centers (i-1..i, j-1..j, k-1..k).
+  // Start with the halo-independent core, then exclude every node whose
+  // stencil can intersect a center layer modified after the halo exchange.
+  int safeILo = 2, safeIHi = nxn - 3;
+  int safeJLo = 2, safeJHi = nyn - 3;
+  int safeKLo = 2, safeKHi = nzn - 3;
+
+  if (vct->getXleft_neighbor() == MPI_PROC_NULL && bcEMfaceXleft == 2 &&
+    nxc > 10)
+    safeILo = std::max(safeILo, n_layers_sal + 2);
+  if (vct->getXright_neighbor() == MPI_PROC_NULL && bcEMfaceXright == 2 &&
+    nxc > 10)
+    safeIHi = std::min(safeIHi, nxn - n_layers_sal - 3);
+  if (vct->getYleft_neighbor() == MPI_PROC_NULL && bcEMfaceYleft == 2 &&
+    nyc > 10)
+    safeJLo = std::max(safeJLo, n_layers_sal + 2);
+  if (vct->getYright_neighbor() == MPI_PROC_NULL && bcEMfaceYright == 2 &&
+    nyc > 10)
+    safeJHi = std::min(safeJHi, nyn - n_layers_sal - 3);
+  if (vct->getZleft_neighbor() == MPI_PROC_NULL && bcEMfaceZleft == 2 &&
+    nzc > 10)
+    safeKLo = std::max(safeKLo, n_layers_sal + 2);
+  if (vct->getZright_neighbor() == MPI_PROC_NULL && bcEMfaceZright == 2 &&
+    nzc > 10)
+    safeKHi = std::min(safeKHi, nzn - n_layers_sal - 3);
+
+  // The case-specific fixes do not modify all three components to the same
+  // depth.  Preserve a separate Y-safe box per component so work that is
+  // genuinely independent is not needlessly delayed:
+  //   GEM:     Bx/Bz change on 3 layers, By only on the ghost layer.
+  //   ForceFree: Bz changes on 3 layers, Bx/By only on the ghost layer.
+  int bxSafeJLo = safeJLo, bxSafeJHi = safeJHi;
+  int bySafeJLo = safeJLo, bySafeJHi = safeJHi;
+  int bzSafeJLo = safeJLo, bzSafeJHi = safeJHi;
+  const bool lowYPhysical = vct->getYleft_neighbor() == MPI_PROC_NULL;
+  const bool highYPhysical = vct->getYright_neighbor() == MPI_PROC_NULL;
+  if (isGemCase) {
+    if (lowYPhysical) {
+    bxSafeJLo = std::max(bxSafeJLo, 4);
+    bzSafeJLo = std::max(bzSafeJLo, 4);
+    }
+    if (highYPhysical) {
+    bxSafeJHi = std::min(bxSafeJHi, nyn - 5);
+    bzSafeJHi = std::min(bzSafeJHi, nyn - 5);
+    }
+  } else if (isForceFreeCase) {
+    if (lowYPhysical)
+    bzSafeJLo = std::max(bzSafeJLo, 4);
+    if (highYPhysical)
+    bzSafeJHi = std::min(bzSafeJHi, nyn - 5);
+  }
+  box[0] = {safeILo, safeIHi, bxSafeJLo, bxSafeJHi, safeKLo, safeKHi};
+  box[1] = {safeILo, safeIHi, bySafeJLo, bySafeJHi, safeKLo, safeKHi};
+  box[2] = {safeILo, safeIHi, bzSafeJLo, bzSafeJHi, safeKLo, safeKHi};
+}
+
+// =========================================================================
+//  Linear-part Arnoldi switch for the Maxwell GMRES.
+//  Returns the flag GMRES should toggle, or nullptr when the mode is off or
+//  unsafe: the inflow image BC adds terms not handled here, and the NCCL
+//  image graph is captured once without a linear variant.
+// =========================================================================
+bool* EMfields3D::gpuLinearArnoldiFlag() {
+#if defined(USE_NCCL)
+  return nullptr;
+#else
+  static const bool on = [] {
+    const char* e = getenv("IPIC3D_GMRES_LINEAR_ARNOLDI");
+    return e && atoi(e) != 0;
+  }();
+  if (!on)
+    return nullptr;
+  // The inflow image BC (gpuOpenBoundaryInflowEImage) adds injE terms on
+  // faces with bcEMface == 2 and bcPface == 2. Those are not split into a
+  // linear part, so keep the full operator if any face is configured that
+  // way. Config values, not topology: the decision is the same on all ranks.
+  const Collective* col = &get_col();
+  const bool inflowImage =
+      col->getApplyInflowBcsEImage() &&
+      ((bcEMfaceXleft == 2 && col->getBcPfaceXleft() == 2) ||
+       (bcEMfaceYleft == 2 && col->getBcPfaceYleft() == 2) ||
+       (bcEMfaceYright == 2 && col->getBcPfaceYright() == 2) ||
+       (bcEMfaceZleft == 2 && col->getBcPfaceZleft() == 2) ||
+       (bcEMfaceZright == 2 && col->getBcPfaceZright() == 2) ||
+       (bcEMfaceXright == 2 && col->getBcPfaceXright() == 2));
+  if (inflowImage)
+    return nullptr;
+  return &imageLinearOnly_;
+#endif
+}

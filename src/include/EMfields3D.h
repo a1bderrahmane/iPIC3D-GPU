@@ -620,6 +620,15 @@ public:
   /** Synchronise the solver stream (block host until all solver work is done).
    */
   void gpuSolverStreamSync() { cudaStreamSynchronize(solverStream_); }
+  // Test-only: IPIC3D_FIELD_DUMP=<prefix> writes E, B (nodes+centers), Jh and
+  // rhoh for each rank after every IPIC3D_FIELD_DUMP_EVERY-th cycle.
+  void gpuDumpFieldsForComparison(int cycle);
+  // When true, MaxwellImage applies only the linear part of the operator: the
+  // perfect-conductor rows drop their E/Jhat terms, which do not depend on
+  // the input vector. GMRES sets it around Arnoldi images only
+  // (IPIC3D_GMRES_LINEAR_ARNOLDI=1); residuals always use the full image.
+  bool imageLinearOnly_ = false;
+  bool* gpuLinearArnoldiFlag();
 
   // ---- GPU Solver: host ↔ device synchronisation ----
   /** Copy all primary field arrays from host to device (for initialisation /
@@ -712,6 +721,11 @@ public:
     void gpuCalculateE(int cycle);
     /** GPU version of calculateB. */
     void gpuCalculateB(int cycle);
+    // Per-component node boxes whose center-to-node interpolation can run
+    // before the center-B halo, BC faces, open/SAL and case fixups complete
+    // (their stencils touch none of those cells). Index: 0=Bx, 1=By, 2=Bz.
+    struct GpuNodeBox { int iLo, iHi, jLo, jHi, kLo, kHi; };
+    void gpuBSafeBoxes(GpuNodeBox box[3]) const;
     void gpuCalculateB_cuda_graph(int cycle);
    // void gpu_CalculateB_cuda_graph(int cycle);
 #if defined(CUDA_GRAPH) && defined(USE_NCCL)
@@ -1354,6 +1368,12 @@ private:
   cudaGraphExec_t s1Exec_ = nullptr;
   cudaGraphExec_t s2Exec_ = nullptr;
   cudaGraphExec_t s5Exec_ = nullptr;
+  // Output pointer baked into s5Exec_ (its last node writes d_im). The graph
+  // is rebuilt if MaxwellImage is called with a different d_im.
+  cudaSolverType* s5CapturedIm_ = nullptr;
+  // Linear-part image for GMRES Arnoldi (see imageLinearOnly_).
+  cudaGraphExec_t s5LinExec_ = nullptr;
+  cudaSolverType* s5LinCapturedIm_ = nullptr;
   // gpuCalculateB capture-once/launch-many graphs (see EMfields3DGPU.cpp)
   cudaGraphExec_t bFieldUpdateExec_ = nullptr;
   cudaGraphExec_t bInteriorExec_ = nullptr;
@@ -1363,6 +1383,15 @@ private:
   cudaGraphExec_t hatBlockingExec_  = nullptr;  // blocking fallback: full interpC2N x3 (species-independent)
   cudaGraphExec_t hatRhohatExec_    = nullptr;
   std::vector<cudaGraphExec_t> hatPreExec_;     // per-species: divSymmTensorN2C + scale3
+  // Batched hat path (IPIC3D_HAT_BATCHED=1, HALO_OVERLAP): every species'
+  // div(P) goes to its own center scratch so one halo exchange of 3*ns fields
+  // replaces ns serialised exchanges. Same arithmetic, same species order.
+  std::vector<GPUFieldArray3> d_hatC_, d_hatN_;    // [3*ns] center / node
+  cudaGraphExec_t hatAllPreExec_ = nullptr;        // ns x (divSymmTensor + scale3)
+  cudaGraphExec_t hatAllInteriorExec_ = nullptr;   // 3*ns interior interpC2N
+  cudaGraphExec_t hatAllPostExec_ = nullptr;       // BC + boundary interp + sum3 + PIdot
+  bool gpuHatBatched() const;
+  void gpuHatSpeciesBatched();
   std::vector<cudaGraphExec_t> hatPostExec_;    // per-species: sum3 + PIdot
 #ifdef USE_NCCL
   cudaGraphExec_t bNcclExec_ = nullptr;   // fused field-update+NCCL halo+interp+BC graph (gpuCalculateB_nccl)

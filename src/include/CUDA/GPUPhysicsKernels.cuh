@@ -100,6 +100,8 @@ void gpuPIdotSpecies(cudaSolverType* PIX, cudaSolverType* PIY,
  * @param nxn,nyn,nzn  Grid dimensions.
  * @param dir          Direction (0=X, 1=Y, 2=Z).
  * @param stream       CUDA stream.
+ * @param affine       1: full image row. 0: linear part only (drops the
+ *                     E and Jhat terms that do not depend on the vector).
  */
 void gpuPerfectConductorLeft(
     cudaSolverType* imageX, cudaSolverType* imageY, cudaSolverType* imageZ,
@@ -113,7 +115,8 @@ void gpuPerfectConductorLeft(
     const cudaSolverType* Bz_ext, const cudaSolverType* rhons,
     const cudaSolverType* d_qom, int ns, cudaSolverType dt, cudaSolverType c,
     cudaSolverType th, cudaSolverType FourPI, cudaSolverType delt, int nxn,
-    int nyn, int nzn, int dir, cudaStream_t stream = 0);
+    int nyn, int nzn, int dir, cudaStream_t stream = 0,
+    cudaSolverType affine = 1.0);
 
 /** Same as gpuPerfectConductorLeft but for the RIGHT boundary. */
 void gpuPerfectConductorRight(
@@ -128,7 +131,8 @@ void gpuPerfectConductorRight(
     const cudaSolverType* Bz_ext, const cudaSolverType* rhons,
     const cudaSolverType* d_qom, int ns, cudaSolverType dt, cudaSolverType c,
     cudaSolverType th, cudaSolverType FourPI, cudaSolverType delt, int nxn,
-    int nyn, int nzn, int dir, cudaStream_t stream = 0);
+    int nyn, int nzn, int dir, cudaStream_t stream = 0,
+    cudaSolverType affine = 1.0);
 
 /**
  * @brief GPU perfect conductor BC for source term (LEFT boundary).

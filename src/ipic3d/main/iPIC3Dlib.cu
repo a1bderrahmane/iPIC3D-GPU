@@ -2872,6 +2872,7 @@ void c_Solver::MomentsAwait(int cycle) {
   // Compute the hat quantities required by the implicit field solve.
   EMf->calculateHatFunctions();
 #endif
+  EMf->gpuDumpFieldsForComparison(cycle);
 }
 
 /**

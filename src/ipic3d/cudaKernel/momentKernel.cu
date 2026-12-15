@@ -347,65 +347,86 @@ cellAwareMomentKernel(const int* __restrict__ cell_start_offsets, int num_cells,
   const commonType* __restrict__ pw = pclsArray->getW();
   const commonType* __restrict__ pq = pclsArray->getQ();
 
-  // Process particles in warp-sized batches.
-  for (int batch = 0; batch < cell_count; batch += WARP_SIZE) {
-    const int local_idx = batch + lane;
-    const bool active = local_idx < cell_count;
-    const int pidx = cell_begin + local_idx;
+  // Each lane accumulates its own particles across the WHOLE cell in
+  // registers, then the wavefront reduces once per (moment, node) pair and
+  // the 40 sums of a pass are written by 40 different lanes in parallel.
+  // The previous loop reduced and atomically added 80 values per 64-particle
+  // batch from lane 0 alone (448 particles/cell -> 7 batches -> 560 serial
+  // CAS-loop atomics per cell); it was 63% of all GPU time.
+  // Two passes of 5 moments keep the accumulators at 40 doubles per lane.
+  for (int mBase = 0; mBase < 10; mBase += 5) {
+    commonType acc[5][8];
+#pragma unroll
+    for (int m = 0; m < 5; m++)
+#pragma unroll
+      for (int c = 0; c < 8; c++)
+        acc[m][c] = 0;
 
-    // Load particle data (inactive lanes contribute zero)
-    commonType ui = 0, vi = 0, wi = 0, qi = 0;
-    commonType xpcl = 0, ypcl = 0, zpcl = 0;
+    for (int local_idx = lane; local_idx < cell_count;
+         local_idx += WARP_SIZE) {
+      const int pidx = cell_begin + local_idx;
+      const commonType ui = pu[pidx];
+      const commonType vi = pv[pidx];
+      const commonType wi = pw[pidx];
+      const commonType qi = pq[pidx];
+      const commonType xpcl = px[pidx];
+      const commonType ypcl = py[pidx];
+      const commonType zpcl = pz[pidx];
 
-    if (active) {
-      ui = pu[pidx];
-      vi = pv[pidx];
-      wi = pw[pidx];
-      qi = pq[pidx];
-      xpcl = px[pidx];
-      ypcl = py[pidx];
-      zpcl = pz[pidx];
+      // Trilinear weights using the same arithmetic as momentKernelStayed.
+      const commonType xi0 = xpcl - xn_lo;
+      const commonType xi1 = xn_hi - xpcl;
+      const commonType eta0 = ypcl - yn_lo;
+      const commonType eta1 = yn_hi - ypcl;
+      const commonType zeta0 = zpcl - zn_lo;
+      const commonType zeta1 = zn_hi - zpcl;
+
+      const commonType invVOLqi = inv_vol * qi;
+      const commonType w0 = invVOLqi * xi0;
+      const commonType w1 = invVOLqi * xi1;
+      const commonType w00 = w0 * eta0;
+      const commonType w01 = w0 * eta1;
+      const commonType w10 = w1 * eta0;
+      const commonType w11 = w1 * eta1;
+      const commonType wt[8] = {w00 * zeta0 * inv_vol, w00 * zeta1 * inv_vol,
+                                w01 * zeta0 * inv_vol, w01 * zeta1 * inv_vol,
+                                w10 * zeta0 * inv_vol, w10 * zeta1 * inv_vol,
+                                w11 * zeta0 * inv_vol, w11 * zeta1 * inv_vol};
+      const commonType vmAll[10] = {1.0,     ui,      vi,      wi,      ui * ui,
+                                    ui * vi, ui * wi, vi * vi, vi * wi, wi * wi};
+#pragma unroll
+      for (int m = 0; m < 5; m++) {
+        const commonType vm = (mBase == 0) ? vmAll[m] : vmAll[m + 5];
+#pragma unroll
+        for (int c = 0; c < 8; c++)
+          acc[m][c] += vm * wt[c];
+      }
     }
 
-    // Trilinear weights using the same arithmetic as momentKernelStayed.
-    const commonType xi0 = xpcl - xn_lo;
-    const commonType xi1 = xn_hi - xpcl;
-    const commonType eta0 = ypcl - yn_lo;
-    const commonType eta1 = yn_hi - ypcl;
-    const commonType zeta0 = zpcl - zn_lo;
-    const commonType zeta1 = zn_hi - zpcl;
-
-    const commonType invVOLqi = inv_vol * qi;
-    const commonType w0 = invVOLqi * xi0;
-    const commonType w1 = invVOLqi * xi1;
-    const commonType w00 = w0 * eta0;
-    const commonType w01 = w0 * eta1;
-    const commonType w10 = w1 * eta0;
-    const commonType w11 = w1 * eta1;
-
-    const commonType vm[10] = {active ? 1.0 : 0.0, // charge density
-                               ui,
-                               vi,
-                               wi,
-                               ui * ui,
-                               ui * vi,
-                               ui * wi,
-                               vi * vi,
-                               vi * wi,
-                               wi * wi};
-    const commonType wt[8] = {w00 * zeta0 * inv_vol, w00 * zeta1 * inv_vol,
-                              w01 * zeta0 * inv_vol, w01 * zeta1 * inv_vol,
-                              w10 * zeta0 * inv_vol, w10 * zeta1 * inv_vol,
-                              w11 * zeta0 * inv_vol, w11 * zeta1 * inv_vol};
-
-    // Warp reduction + single atomicAdd per (moment, node) pair
-    for (int m = 0; m < 10; m++) {
+    // Butterfly reduction leaves every sum in every lane; lane t keeps sum t.
+    commonType mine = 0;
+#pragma unroll
+    for (int m = 0; m < 5; m++)
+#pragma unroll
       for (int c = 0; c < 8; c++) {
-        commonType val = vm[m] * wt[c];
-        val = warp_reduce_sum(val);
-        if (lane == 0)
-          atomicAdd(&moments[oneDensity * m + posIndex[c]], val);
+        commonType v = acc[m][c];
+#pragma unroll
+        for (int off = WARP_SIZE / 2; off > 0; off /= 2)
+          v += __shfl_xor_sync(WARP_FULL_MASK, v, off);
+        if (lane == m * 8 + c)
+          mine = v;
       }
+    if (lane < 40) {
+      const int m = mBase + lane / 8;
+      const int c = lane % 8;
+      cudaMomentType* dst = &moments[oneDensity * m + posIndex[c]];
+#if defined(__HIP_PLATFORM_AMD__)
+      // Hardware FP64 add: valid because moments are cudaMalloc'd
+      // (coarse-grained) device memory.
+      unsafeAtomicAdd(dst, mine);
+#else
+      atomicAdd(dst, mine);
+#endif
     }
   }
 }

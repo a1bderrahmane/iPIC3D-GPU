@@ -14,15 +14,20 @@
 // =========================================================================
 //  Thread-block configuration
 // =========================================================================
-static constexpr int BX = 8;
-static constexpr int BY = 8;
-static constexpr int BZ = 4;
+// Thread mapping: threadIdx.x walks k (the contiguous axis, stride 1), so a
+// 64-lane wavefront reads 2 contiguous rows of 32 doubles. The old 8x8x4
+// block put threadIdx.x on i (stride ny*nz): every lane of a wavefront hit a
+// different cache line. Grid/block x and z are swapped accordingly; each
+// thread still computes the same (i,j,k) point, so results are unchanged.
+static constexpr int BX = 1;  // i (slowest)
+static constexpr int BY = 8;  // j
+static constexpr int BZ = 32; // k (contiguous); 1*8*32 = 256 threads
 
 #define IDX3(i, j, k, ny, nz) ((i) * (ny) * (nz) + (j) * (nz) + (k))
 
 static inline dim3 interiorGrid3D(int nxn, int nyn, int nzn) {
-  return dim3(((nxn - 2) + BX - 1) / BX, ((nyn - 2) + BY - 1) / BY,
-              ((nzn - 2) + BZ - 1) / BZ);
+  return dim3(((nzn - 2) + BZ - 1) / BZ, ((nyn - 2) + BY - 1) / BY,
+              ((nxn - 2) + BX - 1) / BX);
 }
 
 // =========================================================================
@@ -107,9 +112,9 @@ k_PIdotSpecies(T* __restrict__ PIX, T* __restrict__ PIY, T* __restrict__ PIZ,
                const T* __restrict__ Bx_ext, const T* __restrict__ By_ext,
                const T* __restrict__ Bz_ext, T beta, int nxn, int nyn,
                int nzn) {
-  int i = blockIdx.x * BX + threadIdx.x + 1;
+  int i = blockIdx.z * BX + threadIdx.z + 1;
   int j = blockIdx.y * BY + threadIdx.y + 1;
-  int k = blockIdx.z * BZ + threadIdx.z + 1;
+  int k = blockIdx.x * BZ + threadIdx.x + 1;
   if (i > nxn - 2 || j > nyn - 2 || k > nzn - 2)
     return;
 
@@ -137,7 +142,7 @@ void gpuPIdotSpecies(cudaSolverType* PIX, cudaSolverType* PIY,
                      cudaSolverType beta, int nxn, int nyn, int nzn,
                      cudaStream_t stream) {
   dim3 grid = interiorGrid3D(nxn, nyn, nzn);
-  dim3 block(BX, BY, BZ);
+  dim3 block(BZ, BY, BX);
   k_PIdotSpecies<<<grid, block, 0, stream>>>(PIX, PIY, PIZ, vX, vY, vZ, Bxn,
                                              Byn, Bzn, Bx_ext, By_ext, Bz_ext,
                                              beta, nxn, nyn, nzn);
@@ -167,7 +172,7 @@ __global__ void k_perfectConductorLeftX(
     const T* __restrict__ Bx_ext, const T* __restrict__ By_ext,
     const T* __restrict__ Bz_ext, const T* __restrict__ rhons,
     const T* __restrict__ qom_d, int ns, T dt, T c, T th, T FourPI, T delt,
-    int nxn, int nyn, int nzn) {
+    int nxn, int nyn, int nzn, T affine) {
   int j = blockIdx.x * blockDim.x + threadIdx.x + 1;
   int k = blockIdx.y * blockDim.y + threadIdx.y + 1;
   if (j > nyn - 2 || k > nzn - 2)
@@ -192,8 +197,8 @@ __global__ void k_perfectConductorLeftX(
   }
 
   // Apply perfect conductor BC
-  imageX[bnd] = vX[bnd] - (Ex[bnd] - susyx * vY[bnd] - suszx * vZ[bnd] -
-                           Jxh[bnd] * dt * th * FourPI) /
+  imageX[bnd] = vX[bnd] - (affine * Ex[bnd] - susyx * vY[bnd] - suszx * vZ[bnd] -
+                           affine * Jxh[bnd] * dt * th * FourPI) /
                               susxx;
   imageY[bnd] = vY[bnd];
   imageZ[bnd] = vZ[bnd];
@@ -209,7 +214,7 @@ __global__ void k_perfectConductorLeftY(
     const T* __restrict__ Bx_ext, const T* __restrict__ By_ext,
     const T* __restrict__ Bz_ext, const T* __restrict__ rhons,
     const T* __restrict__ qom_d, int ns, T dt, T c, T th, T FourPI, T delt,
-    int nxn, int nyn, int nzn) {
+    int nxn, int nyn, int nzn, T affine) {
   int i = blockIdx.x * blockDim.x + threadIdx.x + 1;
   int k = blockIdx.y * blockDim.y + threadIdx.y + 1;
   if (i > nxn - 2 || k > nzn - 2)
@@ -233,8 +238,8 @@ __global__ void k_perfectConductorLeftY(
   }
 
   imageX[bnd] = vX[bnd];
-  imageY[bnd] = vY[bnd] - (Ey[bnd] - susxy * vX[bnd] - suszy * vZ[bnd] -
-                           Jyh[bnd] * dt * th * FourPI) /
+  imageY[bnd] = vY[bnd] - (affine * Ey[bnd] - susxy * vX[bnd] - suszy * vZ[bnd] -
+                           affine * Jyh[bnd] * dt * th * FourPI) /
                               susyy;
   imageZ[bnd] = vZ[bnd];
 }
@@ -249,7 +254,7 @@ __global__ void k_perfectConductorLeftZ(
     const T* __restrict__ Bx_ext, const T* __restrict__ By_ext,
     const T* __restrict__ Bz_ext, const T* __restrict__ rhons,
     const T* __restrict__ qom_d, int ns, T dt, T c, T th, T FourPI, T delt,
-    int nxn, int nyn, int nzn) {
+    int nxn, int nyn, int nzn, T affine) {
   int i = blockIdx.x * blockDim.x + threadIdx.x + 1;
   int j = blockIdx.y * blockDim.y + threadIdx.y + 1;
   if (i > nxn - 2 || j > nyn - 2)
@@ -274,8 +279,8 @@ __global__ void k_perfectConductorLeftZ(
 
   imageX[bnd] = vX[bnd];
   imageY[bnd] = vY[bnd];
-  imageZ[bnd] = vZ[bnd] - (Ez[bnd] - susxz * vX[bnd] - susyz * vY[bnd] -
-                           Jzh[bnd] * dt * th * FourPI) /
+  imageZ[bnd] = vZ[bnd] - (affine * Ez[bnd] - susxz * vX[bnd] - susyz * vY[bnd] -
+                           affine * Jzh[bnd] * dt * th * FourPI) /
                               suszz;
 }
 
@@ -291,7 +296,7 @@ __global__ void k_perfectConductorRightX(
     const T* __restrict__ Bx_ext, const T* __restrict__ By_ext,
     const T* __restrict__ Bz_ext, const T* __restrict__ rhons,
     const T* __restrict__ qom_d, int ns, T dt, T c, T th, T FourPI, T delt,
-    int nxn, int nyn, int nzn) {
+    int nxn, int nyn, int nzn, T affine) {
   int j = blockIdx.x * blockDim.x + threadIdx.x + 1;
   int k = blockIdx.y * blockDim.y + threadIdx.y + 1;
   if (j > nyn - 2 || k > nzn - 2)
@@ -314,8 +319,8 @@ __global__ void k_perfectConductorRightX(
     suszx += (omcy + omcx * omcz) * denom;
   }
 
-  imageX[bnd] = vX[bnd] - (Ex[bnd] - susyx * vY[bnd] - suszx * vZ[bnd] -
-                           Jxh[bnd] * dt * th * FourPI) /
+  imageX[bnd] = vX[bnd] - (affine * Ex[bnd] - susyx * vY[bnd] - suszx * vZ[bnd] -
+                           affine * Jxh[bnd] * dt * th * FourPI) /
                               susxx;
   imageY[bnd] = vY[bnd];
   imageZ[bnd] = vZ[bnd];
@@ -331,7 +336,7 @@ __global__ void k_perfectConductorRightY(
     const T* __restrict__ Bx_ext, const T* __restrict__ By_ext,
     const T* __restrict__ Bz_ext, const T* __restrict__ rhons,
     const T* __restrict__ qom_d, int ns, T dt, T c, T th, T FourPI, T delt,
-    int nxn, int nyn, int nzn) {
+    int nxn, int nyn, int nzn, T affine) {
   int i = blockIdx.x * blockDim.x + threadIdx.x + 1;
   int k = blockIdx.y * blockDim.y + threadIdx.y + 1;
   if (i > nxn - 2 || k > nzn - 2)
@@ -355,8 +360,8 @@ __global__ void k_perfectConductorRightY(
   }
 
   imageX[bnd] = vX[bnd];
-  imageY[bnd] = vY[bnd] - (Ey[bnd] - susxy * vX[bnd] - suszy * vZ[bnd] -
-                           Jyh[bnd] * dt * th * FourPI) /
+  imageY[bnd] = vY[bnd] - (affine * Ey[bnd] - susxy * vX[bnd] - suszy * vZ[bnd] -
+                           affine * Jyh[bnd] * dt * th * FourPI) /
                               susyy;
   imageZ[bnd] = vZ[bnd];
 }
@@ -371,7 +376,7 @@ __global__ void k_perfectConductorRightZ(
     const T* __restrict__ Bx_ext, const T* __restrict__ By_ext,
     const T* __restrict__ Bz_ext, const T* __restrict__ rhons,
     const T* __restrict__ qom_d, int ns, T dt, T c, T th, T FourPI, T delt,
-    int nxn, int nyn, int nzn) {
+    int nxn, int nyn, int nzn, T affine) {
   int i = blockIdx.x * blockDim.x + threadIdx.x + 1;
   int j = blockIdx.y * blockDim.y + threadIdx.y + 1;
   if (i > nxn - 2 || j > nyn - 2)
@@ -396,8 +401,8 @@ __global__ void k_perfectConductorRightZ(
 
   imageX[bnd] = vX[bnd];
   imageY[bnd] = vY[bnd];
-  imageZ[bnd] = vZ[bnd] - (Ez[bnd] - susxz * vX[bnd] - susyz * vY[bnd] -
-                           Jzh[bnd] * dt * th * FourPI) /
+  imageZ[bnd] = vZ[bnd] - (affine * Ez[bnd] - susxz * vX[bnd] - susyz * vY[bnd] -
+                           affine * Jzh[bnd] * dt * th * FourPI) /
                               suszz;
 }
 
@@ -513,28 +518,28 @@ void gpuPerfectConductorLeft(
     const cudaSolverType* Bz_ext, const cudaSolverType* rhons,
     const cudaSolverType* d_qom, int ns, cudaSolverType dt, cudaSolverType c,
     cudaSolverType th, cudaSolverType FourPI, cudaSolverType delt, int nxn,
-    int nyn, int nzn, int dir, cudaStream_t stream) {
+    int nyn, int nzn, int dir, cudaStream_t stream, cudaSolverType affine) {
   switch (dir) {
   case 0: {
     dim3 grid = faceGrid2D(nyn, nzn);
     k_perfectConductorLeftX<<<grid, faceBlock2D, 0, stream>>>(
         imageX, imageY, imageZ, vectX, vectY, vectZ, Ex, Jxh, Bxn, Byn, Bzn,
         Bx_ext, By_ext, Bz_ext, rhons, d_qom, ns, dt, c, th, FourPI, delt, nxn,
-        nyn, nzn);
+        nyn, nzn, affine);
   } break;
   case 1: {
     dim3 grid = faceGrid2D(nxn, nzn);
     k_perfectConductorLeftY<<<grid, faceBlock2D, 0, stream>>>(
         imageX, imageY, imageZ, vectX, vectY, vectZ, Ey, Jyh, Bxn, Byn, Bzn,
         Bx_ext, By_ext, Bz_ext, rhons, d_qom, ns, dt, c, th, FourPI, delt, nxn,
-        nyn, nzn);
+        nyn, nzn, affine);
   } break;
   case 2: {
     dim3 grid = faceGrid2D(nxn, nyn);
     k_perfectConductorLeftZ<<<grid, faceBlock2D, 0, stream>>>(
         imageX, imageY, imageZ, vectX, vectY, vectZ, Ez, Jzh, Bxn, Byn, Bzn,
         Bx_ext, By_ext, Bz_ext, rhons, d_qom, ns, dt, c, th, FourPI, delt, nxn,
-        nyn, nzn);
+        nyn, nzn, affine);
   } break;
   }
   cudaErrChk(cudaGetLastError());
@@ -552,28 +557,28 @@ void gpuPerfectConductorRight(
     const cudaSolverType* Bz_ext, const cudaSolverType* rhons,
     const cudaSolverType* d_qom, int ns, cudaSolverType dt, cudaSolverType c,
     cudaSolverType th, cudaSolverType FourPI, cudaSolverType delt, int nxn,
-    int nyn, int nzn, int dir, cudaStream_t stream) {
+    int nyn, int nzn, int dir, cudaStream_t stream, cudaSolverType affine) {
   switch (dir) {
   case 0: {
     dim3 grid = faceGrid2D(nyn, nzn);
     k_perfectConductorRightX<<<grid, faceBlock2D, 0, stream>>>(
         imageX, imageY, imageZ, vectX, vectY, vectZ, Ex, Jxh, Bxn, Byn, Bzn,
         Bx_ext, By_ext, Bz_ext, rhons, d_qom, ns, dt, c, th, FourPI, delt, nxn,
-        nyn, nzn);
+        nyn, nzn, affine);
   } break;
   case 1: {
     dim3 grid = faceGrid2D(nxn, nzn);
     k_perfectConductorRightY<<<grid, faceBlock2D, 0, stream>>>(
         imageX, imageY, imageZ, vectX, vectY, vectZ, Ey, Jyh, Bxn, Byn, Bzn,
         Bx_ext, By_ext, Bz_ext, rhons, d_qom, ns, dt, c, th, FourPI, delt, nxn,
-        nyn, nzn);
+        nyn, nzn, affine);
   } break;
   case 2: {
     dim3 grid = faceGrid2D(nxn, nyn);
     k_perfectConductorRightZ<<<grid, faceBlock2D, 0, stream>>>(
         imageX, imageY, imageZ, vectX, vectY, vectZ, Ez, Jzh, Bxn, Byn, Bzn,
         Bx_ext, By_ext, Bz_ext, rhons, d_qom, ns, dt, c, th, FourPI, delt, nxn,
-        nyn, nzn);
+        nyn, nzn, affine);
   } break;
   }
   cudaErrChk(cudaGetLastError());
@@ -1478,9 +1483,9 @@ k_BlockJacobiPrecond(T* __restrict__ zX, T* __restrict__ zY, T* __restrict__ zZ,
                      T wy,         // 1 + δ²/2 / hy²
                      T wz,         // 1 + δ²/2 / hz²
                      int nxn, int nyn, int nzn) {
-  int i = blockIdx.x * BX + threadIdx.x + 1;
+  int i = blockIdx.z * BX + threadIdx.z + 1;
   int j = blockIdx.y * BY + threadIdx.y + 1;
-  int k = blockIdx.z * BZ + threadIdx.z + 1;
+  int k = blockIdx.x * BZ + threadIdx.x + 1;
   if (i > nxn - 2 || j > nyn - 2 || k > nzn - 2)
     return;
 
@@ -1570,7 +1575,7 @@ void gpuBlockJacobiPrecondKernel(
     cudaSolverType diagScalar, cudaSolverType wx, cudaSolverType wy,
     cudaSolverType wz, int nxn, int nyn, int nzn, cudaStream_t stream) {
   dim3 grid = interiorGrid3D(nxn, nyn, nzn);
-  dim3 block(BX, BY, BZ);
+  dim3 block(BZ, BY, BX);
   k_BlockJacobiPrecond<<<grid, block, 0, stream>>>(
       zX, zY, zZ, rX, rY, rZ, Bxn, Byn, Bzn, Bx_ext, By_ext, Bz_ext, rhons,
       d_qom, ns, dt, c_val, delt, FourPI, diagScalar, wx, wy, wz, nxn, nyn,
@@ -1591,9 +1596,9 @@ __global__ void k_PrecomputeBlockJacobiInv(
     const T* __restrict__ rhons, const T* __restrict__ d_qom, int ns, T dt,
     T c_val, T delt, T FourPI, T diagScalar, T wx, T wy, T wz, int nxn, int nyn,
     int nzn) {
-  int i = blockIdx.x * BX + threadIdx.x + 1;
+  int i = blockIdx.z * BX + threadIdx.z + 1;
   int j = blockIdx.y * BY + threadIdx.y + 1;
-  int k = blockIdx.z * BZ + threadIdx.z + 1;
+  int k = blockIdx.x * BZ + threadIdx.x + 1;
   if (i > nxn - 2 || j > nyn - 2 || k > nzn - 2)
     return;
 
@@ -1655,7 +1660,7 @@ void gpuPrecomputeBlockJacobiInv(
     cudaSolverType wy, cudaSolverType wz, int nxn, int nyn, int nzn,
     cudaStream_t stream) {
   dim3 grid = interiorGrid3D(nxn, nyn, nzn);
-  dim3 block(BX, BY, BZ);
+  dim3 block(BZ, BY, BX);
   k_PrecomputeBlockJacobiInv<<<grid, block, 0, stream>>>(
       Dinv, Bxn, Byn, Bzn, Bx_ext, By_ext, Bz_ext, rhons, d_qom, ns, dt, c_val,
       delt, FourPI, diagScalar, wx, wy, wz, nxn, nyn, nzn);
@@ -1673,9 +1678,9 @@ __global__ void k_ApplyBlockJacobiInvKrylov(T* __restrict__ zKrylov,
                                             const T* __restrict__ rKrylov,
                                             const T* __restrict__ Dinv, int nxn,
                                             int nyn, int nzn) {
-  int i = blockIdx.x * BX + threadIdx.x + 1;
+  int i = blockIdx.z * BX + threadIdx.z + 1;
   int j = blockIdx.y * BY + threadIdx.y + 1;
-  int k = blockIdx.z * BZ + threadIdx.z + 1;
+  int k = blockIdx.x * BZ + threadIdx.x + 1;
   if (i > nxn - 2 || j > nyn - 2 || k > nzn - 2)
     return;
 
@@ -1714,7 +1719,7 @@ void gpuApplyBlockJacobiInvKrylov(cudaSolverType* zKrylov,
                                   const cudaSolverType* Dinv, int nxn, int nyn,
                                   int nzn, cudaStream_t stream) {
   dim3 grid = interiorGrid3D(nxn, nyn, nzn);
-  dim3 block(BX, BY, BZ);
+  dim3 block(BZ, BY, BX);
   k_ApplyBlockJacobiInvKrylov<<<grid, block, 0, stream>>>(zKrylov, rKrylov,
                                                           Dinv, nxn, nyn, nzn);
   cudaErrChk(cudaGetLastError());

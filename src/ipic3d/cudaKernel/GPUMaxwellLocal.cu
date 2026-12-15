@@ -24,9 +24,14 @@
 // =========================================================================
 //  Thread-block configuration (matches GPUStencils.cu)
 // =========================================================================
-static constexpr int BX = 8;
-static constexpr int BY = 8;
-static constexpr int BZ = 4; // 8×8×4 = 256 threads
+// Thread mapping: threadIdx.x walks k (the contiguous axis, stride 1), so a
+// 64-lane wavefront reads 2 contiguous rows of 32 doubles. The old 8x8x4
+// block put threadIdx.x on i (stride ny*nz): every lane of a wavefront hit a
+// different cache line. Grid/block x and z are swapped accordingly; each
+// thread still computes the same (i,j,k) point, so results are unchanged.
+static constexpr int BX = 1;  // i (slowest)
+static constexpr int BY = 8;  // j
+static constexpr int BZ = 32; // k (contiguous); 1*8*32 = 256 threads
 
 // =========================================================================
 //  Helpers
@@ -34,8 +39,8 @@ static constexpr int BZ = 4; // 8×8×4 = 256 threads
 
 /** Compute 3D grid covering interior cells: i ∈ [1, n-2]. */
 static inline dim3 interiorGrid(int nx, int ny, int nz) {
-  return dim3(((nx - 2) + BX - 1) / BX, ((ny - 2) + BY - 1) / BY,
-              ((nz - 2) + BZ - 1) / BZ);
+  return dim3(((nz - 2) + BZ - 1) / BZ, ((ny - 2) + BY - 1) / BY,
+              ((nx - 2) + BX - 1) / BX);
 }
 
 // =========================================================================
@@ -58,9 +63,9 @@ __global__ void k_maxwellLocalCenterOps(
     const T* __restrict__ vZ, const T* __restrict__ dX,
     const T* __restrict__ dY, const T* __restrict__ dZ, int nxc, int nyc,
     int nzc, int nyn, int nzn, T invdx, T invdy, T invdz) {
-  int i = blockIdx.x * BX + threadIdx.x + 1;
+  int i = blockIdx.z * BX + threadIdx.z + 1;
   int j = blockIdx.y * BY + threadIdx.y + 1;
-  int k = blockIdx.z * BZ + threadIdx.z + 1;
+  int k = blockIdx.x * BZ + threadIdx.x + 1;
   if (i > nxc - 2 || j > nyc - 2 || k > nzc - 2)
     return;
 
@@ -193,9 +198,9 @@ __global__ void k_maxwellLocalNodeFused(
     const T* __restrict__ vZ, const T* __restrict__ dX,
     const T* __restrict__ dY, const T* __restrict__ dZ, int nxn, int nyn,
     int nzn, T invdx, T invdy, T invdz, T dt2) {
-  int i = blockIdx.x * BX + threadIdx.x + 1;
+  int i = blockIdx.z * BX + threadIdx.z + 1;
   int j = blockIdx.y * BY + threadIdx.y + 1;
-  int k = blockIdx.z * BZ + threadIdx.z + 1;
+  int k = blockIdx.x * BZ + threadIdx.x + 1;
   if (i > nxn - 2 || j > nyn - 2 || k > nzn - 2)
     return;
 
@@ -326,7 +331,7 @@ void gpuMaxwellLocalCenterOps(
     cudaStream_t stream) {
   int nyn = nyc + 1, nzn = nzc + 1;
   dim3 grid = interiorGrid(nxc, nyc, nzc);
-  dim3 block(BX, BY, BZ);
+  dim3 block(BZ, BY, BX);
   k_maxwellLocalCenterOps<<<grid, block, 0, stream>>>(
       gExX, gExY, gExZ, gEyX, gEyY, gEyZ, gEzX, gEzY, gEzZ, divD, vX, vY, vZ,
       dX, dY, dZ, nxc, nyc, nzc, nyn, nzn, invdx, invdy, invdz);
@@ -346,7 +351,7 @@ void gpuMaxwellLocalNodeFused(
     cudaSolverType invdy, cudaSolverType invdz, cudaSolverType dt2,
     cudaStream_t stream) {
   dim3 grid = interiorGrid(nxn, nyn, nzn);
-  dim3 block(BX, BY, BZ);
+  dim3 block(BZ, BY, BX);
   k_maxwellLocalNodeFused<<<grid, block, 0, stream>>>(
       d_im, gExX, gExY, gExZ, gEyX, gEyY, gEyZ, gEzX, gEzY, gEzZ, divD, vX, vY,
       vZ, dX, dY, dZ, nxn, nyn, nzn, invdx, invdy, invdz, dt2);

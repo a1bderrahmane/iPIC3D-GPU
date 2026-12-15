@@ -126,7 +126,7 @@ void gpuAddscale2_3(cudaSolverType alfa, cudaSolverType beta,
 
 /**
  * Local dot product: sum_i a[i]*b[i].
- * d_scratch must point to a device cudaSolverType.
+ * d_scratch must hold BLAS_SCRATCH_DOUBLES device values.
  * Returns the result synchronously (D2H copy after kernel).
  */
 cudaSolverType gpuDot(const cudaSolverType* a, const cudaSolverType* b,
@@ -135,7 +135,7 @@ cudaSolverType gpuDot(const cudaSolverType* a, const cudaSolverType* b,
 
 /**
  * Local squared norm: sum_i a[i]*a[i].
- * d_scratch must point to a device cudaSolverType.
+ * d_scratch must hold BLAS_SCRATCH_DOUBLES device values.
  * Returns the result synchronously.
  */
 cudaSolverType gpuNorm2(const cudaSolverType* a, size_t n,
@@ -206,6 +206,13 @@ void gpuSolver2Phys1(cudaSolverType* d_phys, const cudaSolverType* d_solver,
 // =========================================================================
 //  Scratch buffer helpers
 // =========================================================================
+
+/** Reduction scratch layout: results in [0, BLAS_PARTIALS_OFFSET), per-block
+ *  partials after that (up to 1024 blocks x BLAS_MAX_BATCH accumulators).
+ *  Every d_scratch passed to the reductions must hold BLAS_SCRATCH_DOUBLES. */
+constexpr int BLAS_MAX_BATCH = 22;      // GMRES_M + 2
+constexpr int BLAS_PARTIALS_OFFSET = 64;
+constexpr int BLAS_SCRATCH_DOUBLES = BLAS_PARTIALS_OFFSET + 1024 * BLAS_MAX_BATCH;
 
 /** Allocate a small device scratch buffer (one cudaSolverType) for reductions.
  */

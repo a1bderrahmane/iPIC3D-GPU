@@ -337,6 +337,11 @@ void EMfields3D::gpuSolverFree()
         cudaGraphExecDestroy(s5Exec_);
         s5Exec_ = nullptr;
     }
+    if (s5LinExec_)
+    {
+        cudaGraphExecDestroy(s5LinExec_);
+        s5LinExec_ = nullptr;
+    }
     if (bFieldUpdateExec_)
     {
         cudaGraphExecDestroy(bFieldUpdateExec_);
@@ -387,6 +392,14 @@ void EMfields3D::gpuSolverFree()
             cudaGraphExecDestroy(g);
     hatPreExec_.clear();
     hatPostExec_.clear();
+    for (cudaGraphExec_t *g : {&hatAllPreExec_, &hatAllInteriorExec_, &hatAllPostExec_})
+        if (*g)
+        {
+            cudaGraphExecDestroy(*g);
+            *g = nullptr;
+        }
+    d_hatC_.clear();
+    d_hatN_.clear();
 
 #ifdef USE_NCCL
     for (auto &g : hatNcclExec_)
@@ -899,6 +912,12 @@ void EMfields3D::gpuMaxwellImage_cuda_graph_refactored(cudaSolverType *d_im, cud
 
     cudaSolverType *d_divD = d_PHI.devPtr(); // div(D) scratch (dead during Maxwell solve)
 
+    // Two tail graphs: full image, and linear part only (conductor rows
+    // without their E/Jhat terms) for GMRES Arnoldi. The conductor wrappers
+    // read imageLinearOnly_ at capture time, so each graph bakes in its mode.
+    cudaGraphExec_t &tailExec = imageLinearOnly_ ? s5LinExec_ : s5Exec_;
+    cudaSolverType *&tailIm = imageLinearOnly_ ? s5LinCapturedIm_ : s5CapturedIm_;
+
     // ---- eager: Krylov -> physical (d_vector varies, cannot capture) ----
     gpuSolver2Phys3(d_vectX.devPtr(), d_vectY.devPtr(), d_vectZ.devPtr(),
                     d_vector, nxn, nyn, nzn, solverStream_);
@@ -973,7 +992,7 @@ void EMfields3D::gpuMaxwellImage_cuda_graph_refactored(cudaSolverType *d_im, cud
     nvtxRangePop();
 
     // =====================================================================
-    //  g_bc_post (s5Exec_): BC faces + boundary divC2N/gradC2N
+    //  g_bc_post (tailExec): BC faces + boundary divC2N/gradC2N
     //  + neg3 + sub3 + scale3 + sumAddTwo3 + conductor/openBC.
     //  One long graph — the old g_post is folded in (no sync separates them).
     // =====================================================================
@@ -984,7 +1003,12 @@ void EMfields3D::gpuMaxwellImage_cuda_graph_refactored(cudaSolverType *d_im, cud
     bool hasLeftZ = (vct->getZleft_neighbor() == MPI_PROC_NULL && bcEMfaceZleft == 0);
     bool hasRightZ = (vct->getZright_neighbor() == MPI_PROC_NULL && bcEMfaceZright == 0);
 
-    if (s5Exec_ == nullptr)
+    if (tailExec != nullptr && tailIm != d_im)
+    {
+        cudaErrChk(cudaGraphExecDestroy(tailExec));
+        tailExec = nullptr;
+    }
+    if (tailExec == nullptr)
     {
         cudaGraph_t g5;
         cudaStreamBeginCapture(solverStream_, cudaStreamCaptureModeThreadLocal);
@@ -1047,11 +1071,12 @@ void EMfields3D::gpuMaxwellImage_cuda_graph_refactored(cudaSolverType *d_im, cud
                         d_imageX.devPtr(), d_imageY.devPtr(), d_imageZ.devPtr(),
                         nxn, nyn, nzn, solverStream_);
         cudaStreamEndCapture(solverStream_, &g5);
-        cudaGraphInstantiate(&s5Exec_, g5, NULL, NULL, 0);
+        cudaGraphInstantiate(&tailExec, g5, NULL, NULL, 0);
+        tailIm = d_im;
         cudaGraphDestroy(g5);
     }
     nvtxRangePush("g_bc_post");
-    cudaGraphLaunch(s5Exec_, solverStream_);
+    cudaGraphLaunch(tailExec, solverStream_);
     nvtxRangePop();
 
 #else // ---------- blocking fallback  ----------
@@ -1071,7 +1096,7 @@ void EMfields3D::gpuMaxwellImage_cuda_graph_refactored(cudaSolverType *d_im, cud
     //  + gradC2N(divD) -> temp.  Both blocking halo exchanges above have
     //  fully completed before this launches, so these kernels only ever
     //  read finished ghost data -- capture-once/launch-every-call is safe,
-    //  exactly like s1Exec_/s5Exec_ above.
+    //  exactly like s1Exec_/tailExec above.
     // =====================================================================
     if (s2Exec_ == nullptr)
     {
@@ -1102,7 +1127,12 @@ void EMfields3D::gpuMaxwellImage_cuda_graph_refactored(cudaSolverType *d_im, cud
     bool hasLeftZ = (vct->getZleft_neighbor() == MPI_PROC_NULL && bcEMfaceZleft == 0);
     bool hasRightZ = (vct->getZright_neighbor() == MPI_PROC_NULL && bcEMfaceZright == 0);
 
-    if (s5Exec_ == nullptr)
+    if (tailExec != nullptr && tailIm != d_im)
+    {
+        cudaErrChk(cudaGraphExecDestroy(tailExec));
+        tailExec = nullptr;
+    }
+    if (tailExec == nullptr)
     {
         cudaGraph_t g5;
         cudaErrChk(cudaStreamBeginCapture(solverStream_, cudaStreamCaptureModeThreadLocal));
@@ -1141,12 +1171,13 @@ void EMfields3D::gpuMaxwellImage_cuda_graph_refactored(cudaSolverType *d_im, cud
                         nxn, nyn, nzn, solverStream_);
 
         cudaErrChk(cudaStreamEndCapture(solverStream_, &g5));
-        cudaErrChk(cudaGraphInstantiate(&s5Exec_, g5, NULL, NULL, 0));
+        cudaErrChk(cudaGraphInstantiate(&tailExec, g5, NULL, NULL, 0));
+        tailIm = d_im;
         cudaErrChk(cudaGraphDestroy(g5));
     }
 
     nvtxRangePush("g_bc_post_blocking");
-    cudaErrChk(cudaGraphLaunch(s5Exec_, solverStream_));
+    cudaErrChk(cudaGraphLaunch(tailExec, solverStream_));
     nvtxRangePop();
 #endif
     //  ---- eager: physical -> Krylov (d_im varies, cannot capture) ----
@@ -1228,9 +1259,18 @@ void EMfields3D::gpuCalculateB_cuda_graph(int cycle)
         {
             cudaGraph_t gi;
             cudaStreamBeginCapture(solverStream_, cudaStreamCaptureModeThreadLocal);
-            gpuInterpC2N_interior(d_Bxn.devPtr(), d_Bxc.devPtr(), nxn, nyn, nzn, solverStream_);
-            gpuInterpC2N_interior(d_Byn.devPtr(), d_Byc.devPtr(), nxn, nyn, nzn, solverStream_);
-            gpuInterpC2N_interior(d_Bzn.devPtr(), d_Bzc.devPtr(), nxn, nyn, nzn, solverStream_);
+            // Only nodes whose stencil reads neither halo cells nor center
+            // layers rewritten by the BC/open/case fixups in bBcPostExec_
+            // (GEM: Bx/Bz on 3 Y-wall layers). Using the plain interior box
+            // here left Bx/Bz node rows j=3 and nyn-4 stale on Y walls.
+            GpuNodeBox box[3];
+            gpuBSafeBoxes(box);
+            GPUFieldArray3* bn[3] = {&d_Bxn, &d_Byn, &d_Bzn};
+            GPUFieldArray3* bc[3] = {&d_Bxc, &d_Byc, &d_Bzc};
+            for (int c3 = 0; c3 < 3; ++c3)
+                gpuInterpC2N_range(bn[c3]->devPtr(), bc[c3]->devPtr(), nxn, nyn, nzn,
+                                   box[c3].iLo, box[c3].iHi, box[c3].jLo, box[c3].jHi,
+                                   box[c3].kLo, box[c3].kHi, solverStream_);
             cudaStreamEndCapture(solverStream_, &gi);
             cudaGraphInstantiate(&bInteriorExec_, gi, NULL, NULL, 0);
             cudaGraphDestroy(gi);
@@ -1270,9 +1310,17 @@ void EMfields3D::gpuCalculateB_cuda_graph(int cycle)
                     gpuFixBforcefree();
             }
 
-            gpuInterpC2N_boundary(d_Bxn.devPtr(), d_Bxc.devPtr(), nxn, nyn, nzn, solverStream_);
-            gpuInterpC2N_boundary(d_Byn.devPtr(), d_Byc.devPtr(), nxn, nyn, nzn, solverStream_);
-            gpuInterpC2N_boundary(d_Bzn.devPtr(), d_Bzc.devPtr(), nxn, nyn, nzn, solverStream_);
+            {
+                GpuNodeBox box[3];
+                gpuBSafeBoxes(box);
+                GPUFieldArray3* bn[3] = {&d_Bxn, &d_Byn, &d_Bzn};
+                GPUFieldArray3* bc[3] = {&d_Bxc, &d_Byc, &d_Bzc};
+                for (int c3 = 0; c3 < 3; ++c3)
+                    gpuInterpC2N_complement(bn[c3]->devPtr(), bc[c3]->devPtr(), nxn, nyn, nzn,
+                                            box[c3].iLo, box[c3].iHi, box[c3].jLo,
+                                            box[c3].jHi, box[c3].kLo, box[c3].kHi,
+                                            solverStream_);
+            }
 
             cudaStreamEndCapture(solverStream_, &g5);
             cudaGraphInstantiate(&bBcPostExec_, g5, NULL, NULL, 0);
@@ -1377,9 +1425,17 @@ void EMfields3D::gpuBuildBNcclGraph()
 
     // ---- Branch B (interiorStream_): interior interpC2N, overlaps the NCCL
     //      send/recv above ----
-    gpuInterpC2N_interior(d_Bxn.devPtr(), d_Bxc.devPtr(), nxn, nyn, nzn, interiorStream_);
-    gpuInterpC2N_interior(d_Byn.devPtr(), d_Byc.devPtr(), nxn, nyn, nzn, interiorStream_);
-    gpuInterpC2N_interior(d_Bzn.devPtr(), d_Bzc.devPtr(), nxn, nyn, nzn, interiorStream_);
+    {
+        // Same safe boxes as the eager/MPI-graph paths (see gpuBSafeBoxes).
+        GpuNodeBox box[3];
+        gpuBSafeBoxes(box);
+        GPUFieldArray3* bn[3] = {&d_Bxn, &d_Byn, &d_Bzn};
+        GPUFieldArray3* bc[3] = {&d_Bxc, &d_Byc, &d_Bzc};
+        for (int c3 = 0; c3 < 3; ++c3)
+            gpuInterpC2N_range(bn[c3]->devPtr(), bc[c3]->devPtr(), nxn, nyn, nzn,
+                               box[c3].iLo, box[c3].iHi, box[c3].jLo, box[c3].jHi,
+                               box[c3].kLo, box[c3].kHi, interiorStream_);
+    }
 
     // ---- Join: both branches must finish before boundary compute ----
     cudaErrChk(cudaEventRecord(ncclJoinEvent_, interiorStream_));
@@ -1401,9 +1457,17 @@ void EMfields3D::gpuBuildBNcclGraph()
             gpuFixBforcefree();
     }
 
-    gpuInterpC2N_boundary(d_Bxn.devPtr(), d_Bxc.devPtr(), nxn, nyn, nzn, solverStream_);
-    gpuInterpC2N_boundary(d_Byn.devPtr(), d_Byc.devPtr(), nxn, nyn, nzn, solverStream_);
-    gpuInterpC2N_boundary(d_Bzn.devPtr(), d_Bzc.devPtr(), nxn, nyn, nzn, solverStream_);
+    {
+        // Same safe boxes as the eager/MPI-graph paths (see gpuBSafeBoxes).
+        GpuNodeBox box[3];
+        gpuBSafeBoxes(box);
+        GPUFieldArray3* bn[3] = {&d_Bxn, &d_Byn, &d_Bzn};
+        GPUFieldArray3* bc[3] = {&d_Bxc, &d_Byc, &d_Bzc};
+        for (int c3 = 0; c3 < 3; ++c3)
+            gpuInterpC2N_complement(bn[c3]->devPtr(), bc[c3]->devPtr(), nxn, nyn, nzn,
+                               box[c3].iLo, box[c3].iHi, box[c3].jLo, box[c3].jHi,
+                               box[c3].kLo, box[c3].kHi, solverStream_);
+    }
 
     cudaGraph_t g;
     cudaErrChk(cudaStreamEndCapture(solverStream_, &g));
@@ -1483,7 +1547,7 @@ void EMfields3D::gpuCalculateHatFunctions_cuda_graph()
     cudaSolverType *jptrs[3] = {d_Jxh.devPtr(), d_Jyh.devPtr(), d_Jzh.devPtr()};
     gpuSetAll0_N(jptrs, 3, nodeSize, solverStream_);
 
-    for (int is = 0; is < ns; is++)
+    for (int is = 0; is < ns && !gpuHatBatched(); is++)
     {
         // =====================================================================
         //  g_hat_pre (hatPreExec_[is]): divSymmTensorN2C + scale3.
@@ -1593,6 +1657,9 @@ void EMfields3D::gpuCalculateHatFunctions_cuda_graph()
         cudaErrChk(cudaGraphLaunch(hatPostExec_[is], solverStream_));
         nvtxRangePop();
     }
+
+    if (gpuHatBatched())
+        gpuHatSpeciesBatched();
 
     gpuSmooth3(d_Jxh, d_Jyh, d_Jzh, 1);
 
@@ -1758,5 +1825,128 @@ void EMfields3D::gpuCalculateHatFunctions_nccl()
     g_hatFunctionsTimer.end(solverStream_);
 }
 #endif // CUDA_GRAPH && USE_NCCL
+
+
+// =========================================================================
+//  Batched species loop of the hat functions (graph + HALO_OVERLAP only).
+//  Per species the old loop did: div(P_s) -> center scratch, scale, halo
+//  exchange of 3 center fields, C2N, + J_s, PIdot accumulate into Jh.
+//  Here all ns div(P_s) are computed first into separate buffers, exchanged
+//  in ONE batched halo round (3*ns fields), interpolated, then summed with
+//  J_s and PIdot-accumulated in the same species order as before.
+// =========================================================================
+#ifdef CUDA_GRAPH
+bool EMfields3D::gpuHatBatched() const
+{
+#if defined(CUDA_GRAPH) && defined(HALO_OVERLAP)
+    static const bool on = [] {
+        const char *e = getenv("IPIC3D_HAT_BATCHED");
+        return !e || atoi(e) != 0;  // default on; IPIC3D_HAT_BATCHED=0 disables
+    }();
+    return on && 3 * ns <= HALO_MAX_BATCH;
+#else
+    return false;
+#endif
+}
+
+void EMfields3D::gpuHatSpeciesBatched()
+{
+#if defined(CUDA_GRAPH) && defined(HALO_OVERLAP)
+    const Grid *grid = &get_grid();
+    const double _invdx = grid->get_invdx();
+    const double _invdy = grid->get_invdy();
+    const double _invdz = grid->get_invdz();
+    const size_t nodeSize = (size_t)nxn * nyn * nzn;
+    const size_t centSize = (size_t)nxc * nyc * nzc;
+    const int nf = 3 * ns;
+
+    if ((int)d_hatC_.size() != nf)
+    {
+        d_hatC_.clear();
+        d_hatN_.clear();
+        d_hatC_.reserve(nf);
+        d_hatN_.reserve(nf);
+        for (int f = 0; f < nf; ++f)
+        {
+            d_hatC_.emplace_back(nxc, nyc, nzc);
+            d_hatN_.emplace_back(nxn, nyn, nzn);
+        }
+    }
+
+    if (hatAllPreExec_ == nullptr)
+    {
+        cudaGraph_t g;
+        cudaErrChk(cudaStreamBeginCapture(solverStream_, cudaStreamCaptureModeThreadLocal));
+        for (int is = 0; is < ns; ++is)
+        {
+            GPUFieldArray3 &cx = d_hatC_[3 * is], &cy = d_hatC_[3 * is + 1], &cz = d_hatC_[3 * is + 2];
+            gpuDivSymmTensorN2C(cx.devPtr(), cy.devPtr(), cz.devPtr(),
+                                d_pXXsn.speciesPtr(is), d_pXYsn.speciesPtr(is), d_pXZsn.speciesPtr(is),
+                                d_pYYsn.speciesPtr(is), d_pYZsn.speciesPtr(is), d_pZZsn.speciesPtr(is),
+                                nxc, nyc, nzc, _invdx, _invdy, _invdz, solverStream_);
+            gpuScale3(cx.devPtr(), cy.devPtr(), cz.devPtr(), -dt / 2.0, centSize, solverStream_);
+        }
+        cudaErrChk(cudaStreamEndCapture(solverStream_, &g));
+        cudaErrChk(cudaGraphInstantiate(&hatAllPreExec_, g, NULL, NULL, 0));
+        cudaErrChk(cudaGraphDestroy(g));
+    }
+    nvtxRangePush("g_hat_all_pre");
+    cudaErrChk(cudaGraphLaunch(hatAllPreExec_, solverStream_));
+    nvtxRangePop();
+
+    std::vector<cudaSolverType *> ptrs(nf);
+    for (int f = 0; f < nf; ++f)
+        ptrs[f] = d_hatC_[f].devPtr();
+    nvtxRangePush("hat_all_halo_begin");
+    gpuBatchedHaloBeginExchange(ptrs.data(), nf, nxc, nyc, nzc,
+                                /*isCenter=*/true, /*faceOnly=*/false,
+                                /*isParticle=*/true, solverStream_);
+    nvtxRangePop();
+
+    if (hatAllInteriorExec_ == nullptr)
+    {
+        cudaGraph_t g;
+        cudaErrChk(cudaStreamBeginCapture(solverStream_, cudaStreamCaptureModeThreadLocal));
+        for (int f = 0; f < nf; ++f)
+            gpuInterpC2N_interior(d_hatN_[f].devPtr(), d_hatC_[f].devPtr(), nxn, nyn, nzn, solverStream_);
+        cudaErrChk(cudaStreamEndCapture(solverStream_, &g));
+        cudaErrChk(cudaGraphInstantiate(&hatAllInteriorExec_, g, NULL, NULL, 0));
+        cudaErrChk(cudaGraphDestroy(g));
+    }
+    nvtxRangePush("g_hat_all_interior");
+    cudaErrChk(cudaGraphLaunch(hatAllInteriorExec_, solverStream_));
+    nvtxRangePop();
+
+    nvtxRangePush("hat_all_halo_end");
+    gpuBatchedHaloEndExchange();
+    nvtxRangePop();
+
+    if (hatAllPostExec_ == nullptr)
+    {
+        cudaGraph_t g;
+        cudaErrChk(cudaStreamBeginCapture(solverStream_, cudaStreamCaptureModeThreadLocal));
+        for (int f = 0; f < nf; ++f)
+            gpuBCface_P(nxc, nyc, nzc, d_hatC_[f], 2, 2, 2, 2, 2, 2, &get_vct(), solverStream_);
+        for (int f = 0; f < nf; ++f)
+            gpuInterpC2N_boundary(d_hatN_[f].devPtr(), d_hatC_[f].devPtr(), nxn, nyn, nzn, solverStream_);
+        for (int is = 0; is < ns; ++is)
+        {
+            GPUFieldArray3 &vx = d_hatN_[3 * is], &vy = d_hatN_[3 * is + 1], &vz = d_hatN_[3 * is + 2];
+            gpuSum3(vx.devPtr(), d_Jxs.speciesPtr(is),
+                    vy.devPtr(), d_Jys.speciesPtr(is),
+                    vz.devPtr(), d_Jzs.speciesPtr(is), nodeSize, solverStream_);
+            gpuPIdot(d_Jxh, d_Jyh, d_Jzh, vx, vy, vz, is);
+        }
+        cudaErrChk(cudaStreamEndCapture(solverStream_, &g));
+        cudaErrChk(cudaGraphInstantiate(&hatAllPostExec_, g, NULL, NULL, 0));
+        cudaErrChk(cudaGraphDestroy(g));
+    }
+    nvtxRangePush("g_hat_all_post");
+    cudaErrChk(cudaGraphLaunch(hatAllPostExec_, solverStream_));
+    nvtxRangePop();
+#endif
+}
+
+#endif // CUDA_GRAPH (batched hat functions)
 
 #endif // GPU_SOLVER
