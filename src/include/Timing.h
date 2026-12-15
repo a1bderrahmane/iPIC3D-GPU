@@ -29,6 +29,7 @@ developers: Stefano Markidis, Enrico Camporeale, Giovanni Lapenta, David Burgess
 #define TIMING_H
 
 #include <chrono>
+#include <vector>
 
 // #include "MPIdata.h"
 
@@ -115,6 +116,9 @@ private:
   static double cycleMsSum;
   static double cycleMsSumSq;
   static int nCycles;
+  /** per-cycle total times (ms), kept to compute the median at
+   * stopTiming() */
+  static std::vector<double> cycleMsValues;
 };
 
 #endif // TIMING_H

@@ -2726,10 +2726,10 @@ void c_Solver::CalculateB(int cycle) {
   EMf->calculateB(cycle);
 #endif
   auto tB1 = std::chrono::high_resolution_clock::now();
-  // if (MPIdata::get_rank() == 0) {
-  //   double ms = std::chrono::duration<double, std::milli>(tB1 - tB0).count();
-  //   std::cout << "[CalculateB] total: " << ms << " ms" << std::endl;
-  // }
+  if (MPIdata::get_rank() == 0) {
+    double ms = std::chrono::duration<double, std::milli>(tB1 - tB0).count();
+    std::cout << "[CalculateB] total: " << ms << " ms" << std::endl;
+  }
 }
 
 /**

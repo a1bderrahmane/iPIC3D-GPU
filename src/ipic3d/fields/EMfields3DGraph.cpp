@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <MPIdata.h>
 #include <chrono>
 #ifdef CUDA_GRAPH
@@ -49,10 +50,9 @@ namespace
         const char *label;   // printed in the stderr summary (flag-dependent)
         const char *csvStem; // per-rank CSV file stem
         std::vector<double> ms;
-        cudaEvent_t startEvt = nullptr;
-        cudaEvent_t stopEvt = nullptr;
         int rank = 0;
         bool inited = false;
+        std::chrono::high_resolution_clock::time_point t0;
 
         GpuStageTimer(const char *label_, const char *csvStem_)
             : label(label_), csvStem(csvStem_) {}
@@ -63,28 +63,39 @@ namespace
                 return;
             ms.reserve(1 << 16);
             rank = MPIdata::get_rank();
-            cudaErrChk(cudaEventCreate(&startEvt));
-            cudaErrChk(cudaEventCreate(&stopEvt));
             inited = true;
         }
-        // begin/end bracket work enqueued on `stream` with timing-enabled CUDA
-        // events rather than host std::chrono. cudaGraphLaunch (and the NCCL
-        // kernels it captures) is asynchronous, so a host-side chrono sandwich
-        // around it only measures launch overhead, not actual GPU execution
-        // time. Recording events *on the stream* and syncing on stopEvt in
-        // end() captures the true GPU-side elapsed time instead.
+        // begin/end bracket work enqueued on `stream`, measured as true
+        // wall-clock time via an explicit cudaStreamSynchronize at both ends
+        // rather than cudaEventRecord/cudaEventElapsedTime. Measured directly
+        // (calculate_b_timing vs. a raw cudaStreamSynchronize+chrono
+        // cross-check around gpuCalculateB_nccl's graph launch, 2026-09-10):
+        // cudaEventElapsedTime under-reported the real elapsed time by
+        // ~20-30x for a CUDA/HIP-graph-captured NCCL/RCCL exchange -- network
+        // completion for a graph-captured collective apparently isn't
+        // fenced by the stream's own event ordering the way plain kernel
+        // completion is, so the two recorded event timestamps land close
+        // together even though the region's true wall-clock cost is much
+        // larger. A full cudaStreamSynchronize forces genuine completion, and
+        // a plain std::chrono pair around it cannot be fooled the same way.
+        // This does add a sync at begin() that wasn't there before (end()
+        // already synchronized); in practice the stream is already idle at
+        // that point (the previous end() drained it), so it costs nothing
+        // measurable -- but note that these synchronizes are real
+        // serialization points not present in an uninstrumented build, so a
+        // timing-instrumented binary is not representative of best-case
+        // overlap/throughput.
         void begin(cudaStream_t stream)
         {
             init();
-            cudaErrChk(cudaEventRecord(startEvt, stream));
+            cudaErrChk(cudaStreamSynchronize(stream));
+            t0 = std::chrono::high_resolution_clock::now();
         }
         void end(cudaStream_t stream)
         {
-            cudaErrChk(cudaEventRecord(stopEvt, stream));
-            cudaErrChk(cudaEventSynchronize(stopEvt));
-            float elapsed_ms = 0.0f;
-            cudaErrChk(cudaEventElapsedTime(&elapsed_ms, startEvt, stopEvt));
-            ms.push_back((double)elapsed_ms);
+            cudaErrChk(cudaStreamSynchronize(stream));
+            auto t1 = std::chrono::high_resolution_clock::now();
+            ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
         }
 
         ~GpuStageTimer() { report(); } // runs at program exit
@@ -137,6 +148,18 @@ namespace
                                            "calculate_b_timing");
     static GpuStageTimer g_hatFunctionsTimer("gpuCalculateHatFunctions" GPU_TIMER_SUFFIX,
                                              "hat_functions_timing");
+    // Isolates the eager, host-blocking node-B ghost exchange inside
+    // gpuCalculateB*: calculate_b_timing wraps the whole function, so any
+    // gap between it and this sub-timer's total is time spent outside this
+    // one MPI round (graph launch, other eager calls, host overhead).
+    static GpuStageTimer g_nodeBcExchangeTimer("gpuCommunicateNodeBC_B" GPU_TIMER_SUFFIX,
+                                               "node_bc_b_timing");
+    // Isolates the captured-graph replay (center-B field update + NCCL/MPI
+    // halo exchange + interior/boundary interp, all in one graph launch)
+    // from the rest of gpuCalculateB*. This is where the real per-cycle
+    // cost turned out to live -- see the GpuStageTimer comment above.
+    static GpuStageTimer g_bGraphLaunchTimer("gpuCalculateB_graphLaunch" GPU_TIMER_SUFFIX,
+                                             "b_graph_launch_timing");
 } // namespace
 
 // #ifdef HALO_OVERLAP
@@ -177,27 +200,44 @@ void EMfields3D::gpuNcclInit()
     const VirtualTopology3D *vct = &get_vct();
     MPI_Comm fieldcomm = vct->getFieldComm();
 
-    
+
     int rank, size;
     MPI_Comm_rank(fieldcomm, &rank);
     MPI_Comm_size(fieldcomm, &size);
 
-    // NCCL requires exactly ONE rank per GPU
+    const double tGpuNcclInitStart = MPI_Wtime();
+
+    // NCCL requires exactly ONE rank per GPU. Ranks are commonly bound to
+    // their GPU via a visible-device mask (e.g. ROCR_VISIBLE_DEVICES set
+    // per-rank), which makes cudaGetDevice() return 0 for every rank on the
+    // node regardless of which physical GPU it holds. Compare PCI bus IDs
+    // instead, since those identify the physical device and are unaffected
+    // by visible-device masking.
     {
         MPI_Comm nodeComm;
         MPI_Comm_split_type(fieldcomm, MPI_COMM_TYPE_SHARED, rank, MPI_INFO_NULL, &nodeComm);
         int nodeSize, myDev;
         MPI_Comm_size(nodeComm, &nodeSize);
         cudaErrChk(cudaGetDevice(&myDev));
-        std::vector<int> devs(nodeSize);
-        MPI_Allgather(&myDev, 1, MPI_INT, devs.data(), 1, MPI_INT, nodeComm);
+        constexpr size_t kPciBusIdLen = 16;
+        char myPciBusId[kPciBusIdLen] = {0};
+        cudaErrChk(cudaDeviceGetPCIBusId(myPciBusId, kPciBusIdLen, myDev));
+        std::vector<char> pciBusIds(static_cast<size_t>(nodeSize) * kPciBusIdLen);
+        MPI_Allgather(myPciBusId, kPciBusIdLen, MPI_CHAR,
+                      pciBusIds.data(), kPciBusIdLen, MPI_CHAR, nodeComm);
         MPI_Comm_free(&nodeComm);
-        if (std::count(devs.begin(), devs.end(), myDev) > 1)
+        int matches = 0;
+        for (int i = 0; i < nodeSize; ++i)
+            if (std::strncmp(&pciBusIds[static_cast<size_t>(i) * kPciBusIdLen], myPciBusId, kPciBusIdLen) == 0)
+                ++matches;
+        if (matches > 1)
             eprintf("USE_NCCL requires one MPI rank per GPU, but multiple ranks on "
-                    "this node share CUDA device %d. Run with at most one rank per "
+                    "this node share physical GPU %s. Run with at most one rank per "
                     "GPU, or rebuild with -DUSE_NCCL=OFF to use the MPI halo path.",
-                    myDev);
+                    myPciBusId);
     }
+
+    const double tPciCheckDone = MPI_Wtime();
 
     setenv("NCCL_GRAPH_REGISTER", "1", 0);
 
@@ -206,7 +246,21 @@ void EMfields3D::gpuNcclInit()
         NCCLCHECK(ncclGetUniqueId(&id));
     MPI_Bcast(&id, sizeof(id), MPI_BYTE, 0, fieldcomm);
 
+    const double tUniqueIdDone = MPI_Wtime();
+
     NCCLCHECK(ncclCommInitRank(&fieldNcclComm_, size, id, rank));
+
+    const double tCommInitDone = MPI_Wtime();
+    if (rank == 0) {
+        fprintf(stderr,
+                "[gpuNcclInit timing] pciCheck=%.3fs uniqueId=%.3fs "
+                "ncclCommInitRank=%.3fs (size=%d)\n",
+                tPciCheckDone - tGpuNcclInitStart,
+                tUniqueIdDone - tPciCheckDone,
+                tCommInitDone - tUniqueIdDone,
+                size);
+        fflush(stderr);
+    }
 
     // Peer ranks: identical values you already read for MPI_Isend/Irecv.
     ncclPeerXL_ = vct->getXleft_neighbor();
@@ -1251,8 +1305,10 @@ void EMfields3D::gpuCalculateB_cuda_graph(int cycle)
 #endif
 
     // Communicate node B ghost cells (batched: 3 fields in 1 MPI round)
+    g_nodeBcExchangeTimer.begin(solverStream_);
     gpuCommunicateNodeBC_3mixed(nxn, nyn, nzn,
                                 d_Bxn, col->bcBx, d_Byn, col->bcBy, d_Bzn, col->bcBz);
+    g_nodeBcExchangeTimer.end(solverStream_);
 
     // Case-specific fixes on node-based B
     {
@@ -1368,14 +1424,18 @@ void EMfields3D::gpuCalculateB_nccl(int cycle)
 
     g_calculateBTimer.begin(solverStream_);
 
+    g_bGraphLaunchTimer.begin(solverStream_);
     nvtxRangePush("gB_nccl");
     cudaErrChk(cudaGraphLaunch(bNcclExec_, solverStream_));
     nvtxRangePop();
+    g_bGraphLaunchTimer.end(solverStream_);
 
     // Communicate node B ghost cells (batched: 3 fields in 1 MPI round) --
     // eager, unrelated to the NCCL center-B halo captured above.
+    g_nodeBcExchangeTimer.begin(solverStream_);
     gpuCommunicateNodeBC_3mixed(nxn, nyn, nzn,
                                 d_Bxn, col->bcBx, d_Byn, col->bcBy, d_Bzn, col->bcBz);
+    g_nodeBcExchangeTimer.end(solverStream_);
 
     // Case-specific fixes on node-based B
     {

@@ -75,10 +75,9 @@ namespace
     const char *label;   // printed in the stderr summary (flag-dependent)
     const char *csvStem; // per-rank CSV file stem
     std::vector<double> ms;
-    cudaEvent_t startEvt = nullptr;
-    cudaEvent_t stopEvt = nullptr;
     int rank = 0;
     bool inited = false;
+    std::chrono::high_resolution_clock::time_point t0;
 
     GpuStageTimer(const char *label_, const char *csvStem_)
         : label(label_), csvStem(csvStem_) {}
@@ -89,28 +88,20 @@ namespace
         return;
       ms.reserve(1 << 16);
       rank = MPIdata::get_rank();
-      cudaErrChk(cudaEventCreate(&startEvt));
-      cudaErrChk(cudaEventCreate(&stopEvt));
       inited = true;
     }
-    // begin/end bracket work enqueued on `stream` with timing-enabled CUDA
-    // events rather than host std::chrono. cudaGraphLaunch (and the NCCL
-    // kernels it captures) is asynchronous, so a host-side chrono sandwich
-    // around it only measures launch overhead, not actual GPU execution
-    // time. Recording events *on the stream* and syncing on stopEvt in
-    // end() captures the true GPU-side elapsed time instead.
+
     void begin(cudaStream_t stream)
     {
       init();
-      cudaErrChk(cudaEventRecord(startEvt, stream));
+      cudaErrChk(cudaStreamSynchronize(stream));
+      t0 = std::chrono::high_resolution_clock::now();
     }
     void end(cudaStream_t stream)
     {
-      cudaErrChk(cudaEventRecord(stopEvt, stream));
-      cudaErrChk(cudaEventSynchronize(stopEvt));
-      float elapsed_ms = 0.0f;
-      cudaErrChk(cudaEventElapsedTime(&elapsed_ms, startEvt, stopEvt));
-      ms.push_back((double)elapsed_ms);
+      cudaErrChk(cudaStreamSynchronize(stream));
+      auto t1 = std::chrono::high_resolution_clock::now();
+      ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
     }
 
     ~GpuStageTimer() { report(); } // runs at program exit
@@ -154,15 +145,14 @@ namespace
       }
     }
   };
-  // One timer per function family; each of the three implementations of a
-  // family brackets its whole body with begin()/end(), and the flag-derived
-  // suffix in the label says which implementation this binary ran.
   static GpuStageTimer g_maxwellImageTimer("gpuMaxwellImage" GPU_TIMER_SUFFIX,
                                            "maxwell_image_timing");
   static GpuStageTimer g_calculateBTimer("gpuCalculateB" GPU_TIMER_SUFFIX,
                                          "calculate_b_timing");
   static GpuStageTimer g_hatFunctionsTimer("gpuCalculateHatFunctions" GPU_TIMER_SUFFIX,
                                            "hat_functions_timing");
+  static GpuStageTimer g_nodeBcExchangeTimer("gpuCommunicateNodeBC_B" GPU_TIMER_SUFFIX,
+                                             "node_bc_b_timing");
 } // namespace
 
 #ifdef HALO_OVERLAP
@@ -2600,8 +2590,10 @@ void EMfields3D::gpuCalculateB(int cycle) {
 #endif
 
   // Communicate node B ghost cells (batched: 3 fields in 1 MPI round)
+  g_nodeBcExchangeTimer.begin(solverStream_);
   gpuCommunicateNodeBC_3mixed(nxn, nyn, nzn, d_Bxn, col->bcBx, d_Byn, col->bcBy,
                               d_Bzn, col->bcBz);
+  g_nodeBcExchangeTimer.end(solverStream_);
 
   // Case-specific fixes on node-based B
   if (isGemCase)

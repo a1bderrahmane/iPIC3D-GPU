@@ -25,6 +25,7 @@
 #include "MPIdata.h"
 #include "ompdefs.h" // for omp_get_max_threads
 #include <assert.h>
+#include <cstdio>
 
 // code to check that init() is called before instance()
 //

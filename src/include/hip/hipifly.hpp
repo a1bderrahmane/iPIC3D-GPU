@@ -18,6 +18,7 @@
 #define cudaGetDevice hipGetDevice
 #define cudaGetDeviceCount hipGetDeviceCount
 #define cudaDeviceGetStreamPriorityRange hipDeviceGetStreamPriorityRange
+#define cudaDeviceGetPCIBusId hipDeviceGetPCIBusId
 
 // Memory Management
 #define cudaMalloc hipMalloc

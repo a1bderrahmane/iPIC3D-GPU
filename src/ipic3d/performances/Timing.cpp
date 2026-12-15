@@ -23,9 +23,11 @@
 #include "MPIdata.h"
 #include "ipicdefs.h"
 #include "stdio.h"
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <mpi.h>
+#include <vector>
 
 double Timing::tProgStart = 0.0;
 double Timing::tInitEnd = 0.0;
@@ -34,6 +36,7 @@ double Timing::tLoopEnd = 0.0;
 double Timing::cycleMsSum = 0.0;
 double Timing::cycleMsSumSq = 0.0;
 int Timing::nCycles = 0;
+std::vector<double> Timing::cycleMsValues;
 
 void Timing::markProgramStart() { tProgStart = MPI_Wtime(); }
 void Timing::markInitEnd() { tInitEnd = MPI_Wtime(); }
@@ -51,6 +54,7 @@ void Timing::recordCycle(int rank, TimePoint start, TimePoint sort,
   const double totalMs = ms(start, end);
   cycleMsSum += totalMs;
   cycleMsSumSq += totalMs * totalMs;
+  cycleMsValues.push_back(totalMs);
   nCycles++;
 
   if (rank == 0) {
@@ -128,15 +132,24 @@ void Timing::stopTiming() {
             (cycleMsSumSq - cycleMsSum * cycleMsSum / nCycles) / (nCycles - 1);
         stddevMs = var > 0.0 ? std::sqrt(var) : 0.0;
       }
+      double medianMs = 0.0;
+      if (!cycleMsValues.empty()) {
+        std::vector<double> sorted = cycleMsValues;
+        std::sort(sorted.begin(), sorted.end());
+        const size_t n = sorted.size();
+        medianMs = (n % 2) ? sorted[n / 2]
+                            : 0.5 * (sorted[n / 2 - 1] + sorted[n / 2]);
+      }
       printf(" Total execution    : %g sec (%g hours)\n"
              " Initialization     : %g sec\n"
              " Pre-cycle setup    : %g sec (runtime setup + initial moments)\n"
              " Cycle loop         : %g sec over %d cycles\n"
-             "                      avg = %g ms/cycle, stddev = %g ms\n"
+             "                      avg = %g ms/cycle, median = %g ms/cycle, "
+             "stddev = %g ms\n"
              " Finalize           : %g sec\n",
              totalSec, totalSec / 3600, tInitEnd - tProgStart,
              tLoopStart - tInitEnd, tLoopEnd - tLoopStart, nCycles, avgMs,
-             stddevMs, tend - tLoopEnd);
+             medianMs, stddevMs, tend - tLoopEnd);
     }
     printf(" Simulation Time    : %g sec (%g hours) [end of Init -> end of "
            "Finalize, i.e. pre-cycle setup + cycle loop + finalize]\n",
