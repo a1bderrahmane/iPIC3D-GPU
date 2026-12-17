@@ -403,8 +403,15 @@ cellAwareMomentKernel(const int* __restrict__ cell_start_offsets, int num_cells,
       }
     }
 
-    // Butterfly reduction leaves every sum in every lane; lane t keeps sum t.
-    commonType mine = 0;
+    // Butterfly reduction leaves every sum in every lane. Sum t (t < 40) is
+    // written by lane t % WARP_SIZE: on AMD (64 lanes) lane t writes one sum;
+    // on NVIDIA (32 lanes) lanes 0-7 also write sums 32-39.
+    constexpr int kSums = 5 * 8;
+    constexpr int kPerLane = (kSums + WARP_SIZE - 1) / WARP_SIZE;
+    commonType mine[kPerLane];
+#pragma unroll
+    for (int k = 0; k < kPerLane; k++)
+      mine[k] = 0;
 #pragma unroll
     for (int m = 0; m < 5; m++)
 #pragma unroll
@@ -413,20 +420,25 @@ cellAwareMomentKernel(const int* __restrict__ cell_start_offsets, int num_cells,
 #pragma unroll
         for (int off = WARP_SIZE / 2; off > 0; off /= 2)
           v += __shfl_xor_sync(WARP_FULL_MASK, v, off);
-        if (lane == m * 8 + c)
-          mine = v;
+        const int t = m * 8 + c;
+        if (lane == t % WARP_SIZE)
+          mine[t / WARP_SIZE] = v;
       }
-    if (lane < 40) {
-      const int m = mBase + lane / 8;
-      const int c = lane % 8;
-      cudaMomentType* dst = &moments[oneDensity * m + posIndex[c]];
+#pragma unroll
+    for (int k = 0; k < kPerLane; k++) {
+      const int t = lane + k * WARP_SIZE;
+      if (t < kSums) {
+        const int m = mBase + t / 8;
+        const int c = t % 8;
+        cudaMomentType* dst = &moments[oneDensity * m + posIndex[c]];
 #if defined(__HIP_PLATFORM_AMD__)
-      // Hardware FP64 add: valid because moments are cudaMalloc'd
-      // (coarse-grained) device memory.
-      unsafeAtomicAdd(dst, mine);
+        // Hardware FP64 add: valid because moments are cudaMalloc'd
+        // (coarse-grained) device memory.
+        unsafeAtomicAdd(dst, mine[k]);
 #else
-      atomicAdd(dst, mine);
+        atomicAdd(dst, mine[k]);
 #endif
+      }
     }
   }
 }
