@@ -79,7 +79,10 @@ __global__ void momentKernelNew(momentParameter* momentParam, grid3DCUDA* grid,
  * @param grid Device-side grid descriptor.
  * @param moments Packed moment output buffer for this species.
  */
-__global__ void
+// Launched with DEFAULT_BLOCK_SIZE = 256 threads. Without this bound the
+// compiler assumes 1024-thread blocks, caps the kernel at 128 VGPRs and
+// spills the per-lane moment accumulators to scratch.
+__global__ void __launch_bounds__(256)
 cellAwareMomentKernel(const int* __restrict__ cell_start_offsets, int num_cells,
                       uint32_t num_to_sort, particleArrayCUDA* pclsArray,
                       grid3DCUDA* grid, cudaTypeArray1<cudaMomentType> moments);
