@@ -46,6 +46,8 @@ parse_common() {
 
 node_selected() {   # n
 	local n=$1 spec=$OPT_NODES
+	# machine limit (e.g. Dardel has ~60 GPU nodes): node counts above EXP_MAX_NODES are skipped
+	if [[ -n ${EXP_MAX_NODES:-} ]] && (( n > EXP_MAX_NODES )); then return 1; fi
 	[[ -z $spec ]] && return 0
 	if [[ $spec =~ ^([0-9]+)-([0-9]+)$ ]]; then
 		(( n >= BASH_REMATCH[1] && n <= BASH_REMATCH[2] )); return

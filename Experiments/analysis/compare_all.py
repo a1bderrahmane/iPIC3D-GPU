@@ -8,10 +8,10 @@ runs.csv comes from plot_all.py run on a root whose version folders are named
 
 Writes:
   cycle_time_<setup>.png   per build: ms per cycle (colour = overlap ON/OFF, dashed+square =
-                           before, solid+circle = after) and a zoomed row with OFF vs ON in %
-  overlap_cost.png/.pdf    % change of cycle time when overlap is turned off
-  speedup_after.png/.pdf   before / after cycle time, with and without overlap
-  largest_run.png/.pdf     every configuration at the largest node count, as bars
+                           before, solid+circle = opt_moment) and a zoomed row with OFF vs ON in %
+  overlap_cost.png    % change of cycle time when overlap is turned off
+  speedup_opt_moment.png   before / opt_moment cycle time, with and without overlap
+  largest_run.png     every configuration at the largest node count, as bars
   summary_all.md           cycle-time tables for every configuration
 The shaded bands (and whiskers) span the fastest to the slowest repeat.
 """
@@ -32,7 +32,7 @@ TEXT, TEXT2, GRID, SURFACE = "#191919", "#666666", "#e6e6e6", "#ffffff"
 BLUE, ORANGE, GREEN = "#257de0", "#f47230", "#00b894"
 OVERLAP_COLOR = {"overlap": BLUE, "no_overlap": ORANGE}
 OVERLAP_LABEL = {"overlap": "overlap ON", "no_overlap": "overlap OFF"}
-CODE_STYLE = {"before": ("--", "s", False), "after": ("-", "o", True)}
+CODE_STYLE = {"before": ("--", "s", False), "opt_moment": ("-", "o", True)}
 BUILD_ORDER = ["graph_no_nccl", "graph_nccl", "no_graph_no_nccl"]
 BUILD_LABEL = {"graph_no_nccl": "Graphs, MPI halo", "graph_nccl": "Graphs, RCCL halo",
                "no_graph_no_nccl": "No graphs, MPI halo"}
@@ -54,8 +54,8 @@ plt.rcParams.update({
 def load(csv: Path) -> pd.DataFrame:
     d = pd.read_csv(csv)
     d = d[d.completed.astype(str).str.lower().isin(["true", "1"])] if "completed" in d else d
-    d["code"] = d.version.str.split("_", n=1).str[0]
-    d["overlap"] = d.version.str.split("_", n=1).str[1]
+    d["overlap"] = d.version.str.extract(r"_((?:no_)?overlap)$")[0]
+    d["code"] = d.version.str.replace(r"_(?:no_)?overlap$", "", regex=True)
     g = d.groupby(["setup", "build", "code", "overlap", "nodes"]).cycle_ms
     return g.agg(mean="mean", lo="min", hi="max", n="count").reset_index()
 
@@ -77,7 +77,7 @@ def line(ax, s, color, code, label=None, ms=6):
 
 
 def save(fig, out: Path, name: str):
-    for ext in ("png", "pdf"):
+    for ext in ("png",):
         fig.savefig(out / f"{name}.{ext}", dpi=150, bbox_inches="tight")
     plt.close(fig)
     print(" ", f"{name}.png")
@@ -86,8 +86,8 @@ def save(fig, out: Path, name: str):
 def config_legend(fig, y=1.0):
     h = [Line2D([], [], color=OVERLAP_COLOR[o], ls=CODE_STYLE[c][0], lw=2, marker="o", ms=6,
                 mfc=OVERLAP_COLOR[o] if CODE_STYLE[c][2] else SURFACE, mec=OVERLAP_COLOR[o])
-         for c in ("before", "after") for o in ("overlap", "no_overlap")]
-    lab = [f"{c}, {OVERLAP_LABEL[o]}" for c in ("before", "after") for o in ("overlap", "no_overlap")]
+         for c in ("before", "opt_moment") for o in ("overlap", "no_overlap")]
+    lab = [f"{c}, {OVERLAP_LABEL[o]}" for c in ("before", "opt_moment") for o in ("overlap", "no_overlap")]
     fig.legend(h, lab, loc="upper center", ncol=4, bbox_to_anchor=(0.5, y))
 
 
@@ -110,7 +110,7 @@ def plot_cycle_time(a, out):
             # overlap ON drawn first with bigger markers, OFF on top with smaller ones,
             # so a point hidden behind another still shows as a ring
             for ov, ms in (("overlap", 10), ("no_overlap", 5.5)):
-                for code in ("before", "after"):
+                for code in ("before", "opt_moment"):
                     s = sub[(sub.code == code) & (sub.overlap == ov)].sort_values("nodes")
                     if len(s):
                         line(ax, s, OVERLAP_COLOR[ov], code, ms=ms)
@@ -124,7 +124,7 @@ def plot_cycle_time(a, out):
             # values at the largest node count, in the empty lower-left corner
             last = sub[sub.nodes == nodes[-1]]
             rows = [f"ms per cycle at {nodes[-1]} nodes"]
-            for code in ("before", "after"):
+            for code in ("before", "opt_moment"):
                 r = last[last.code == code]
                 parts = [f"{OVERLAP_LABEL[o].split()[1]} {r[r.overlap == o]['mean'].iloc[0]:.1f}"
                          for o in ("overlap", "no_overlap") if len(r[r.overlap == o])]
@@ -139,12 +139,12 @@ def plot_cycle_time(a, out):
             # zoomed row
             dx.axhline(0, color=TEXT2, lw=1, zorder=1)
             any_off = False
-            for code in ("before", "after"):
+            for code in ("before", "opt_moment"):
                 s = sub[sub.code == code]
                 on, off = s[s.overlap == "overlap"], s[s.overlap == "no_overlap"]
                 if len(off) and len(on):
                     any_off = True
-                    line(dx, ratio_frame(off, on, key), TEXT if code == "after" else TEXT2, code, ms=6)
+                    line(dx, ratio_frame(off, on, key), TEXT if code == "opt_moment" else TEXT2, code, ms=6)
             if not any_off:
                 dx.text(0.5, 0.75, "RCCL halo needs overlap:\nno overlap-OFF build exists",
                         transform=dx.transAxes, ha="center", va="center", color=TEXT2)
@@ -155,11 +155,11 @@ def plot_cycle_time(a, out):
         h = [Line2D([], [], color=OVERLAP_COLOR[o], ls=CODE_STYLE[c][0], lw=2, marker=CODE_STYLE[c][1],
                     ms=9 if o == "overlap" else 5.5,
                     mfc=OVERLAP_COLOR[o] if CODE_STYLE[c][2] else SURFACE, mec=OVERLAP_COLOR[o])
-             for c in ("before", "after") for o in ("overlap", "no_overlap")]
-        lab = [f"{c}, {OVERLAP_LABEL[o]}" for c in ("before", "after") for o in ("overlap", "no_overlap")]
+             for c in ("before", "opt_moment") for o in ("overlap", "no_overlap")]
+        lab = [f"{c}, {OVERLAP_LABEL[o]}" for c in ("before", "opt_moment") for o in ("overlap", "no_overlap")]
         h += [Line2D([], [], color=TEXT2, ls="--", lw=2, marker="s", mfc=SURFACE, mec=TEXT2),
               Line2D([], [], color=TEXT, ls="-", lw=2, marker="o")]
-        lab += ["zoom: before, OFF vs ON", "zoom: after, OFF vs ON"]
+        lab += ["zoom: before, OFF vs ON", "zoom: opt_moment, OFF vs ON"]
         fig.suptitle(SETUP_TITLE[setup] + " - shaded = fastest to slowest repeat", y=0.995, fontweight="bold")
         fig.legend(h, lab, loc="upper center", ncol=3, bbox_to_anchor=(0.5, 0.965))
         fig.tight_layout(rect=(0, 0, 1, 0.9))
@@ -181,7 +181,7 @@ def plot_overlap_cost(a, out):
     for ax, setup in zip(axes, SETUPS):
         sub = a[a.setup == setup]
         for b in BUILD_ORDER:
-            for code in ("before", "after"):
+            for code in ("before", "opt_moment"):
                 s = sub[(sub.build == b) & (sub.code == code)]
                 on, off = s[s.overlap == "overlap"], s[s.overlap == "no_overlap"]
                 if not len(off):
@@ -195,8 +195,8 @@ def plot_overlap_cost(a, out):
     axes[0].set_ylabel("Cycle time change with overlap OFF (%)\n(above 0 = slower without overlap)")
     h = [Line2D([], [], color=BUILD_COLOR[b], ls=CODE_STYLE[c][0], lw=2, marker="o", ms=6,
                 mfc=BUILD_COLOR[b] if CODE_STYLE[c][2] else SURFACE, mec=BUILD_COLOR[b])
-         for c in ("before", "after") for b in ("graph_no_nccl", "no_graph_no_nccl")]
-    lab = [f"{c}, {BUILD_LABEL[b]}" for c in ("before", "after") for b in ("graph_no_nccl", "no_graph_no_nccl")]
+         for c in ("before", "opt_moment") for b in ("graph_no_nccl", "no_graph_no_nccl")]
+    lab = [f"{c}, {BUILD_LABEL[b]}" for c in ("before", "opt_moment") for b in ("graph_no_nccl", "no_graph_no_nccl")]
     fig.legend(h, lab, loc="upper center", ncol=4, bbox_to_anchor=(0.5, 1.10))
     fig.tight_layout()
     save(fig, out, "overlap_cost")
@@ -210,7 +210,7 @@ def plot_speedup(a, out):
         for b in BUILD_ORDER:
             for ov in ("overlap", "no_overlap"):
                 s = sub[(sub.build == b) & (sub.overlap == ov)]
-                bef, aft = s[s.code == "before"], s[s.code == "after"]
+                bef, aft = s[s.code == "before"], s[s.code == "opt_moment"]
                 if not len(aft):
                     continue
                 m = bef.merge(aft, on=key, suffixes=("_b", "_a")).sort_values("nodes")
@@ -226,7 +226,7 @@ def plot_speedup(a, out):
         ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:.2f}x"))
         ax.set_title(SETUP_TITLE[setup])
         ax.set_xlabel("Nodes (8 GPUs each)")
-    axes[0].set_ylabel("Speed-up of after over before\n(before ms / after ms)")
+    axes[0].set_ylabel("Speed-up of opt_moment over before\n(before ms / opt_moment ms)")
     h, lab = [], []
     for b in BUILD_ORDER:
         for ov in ("overlap", "no_overlap"):
@@ -238,12 +238,12 @@ def plot_speedup(a, out):
             lab.append(f"{BUILD_LABEL[b]}, {OVERLAP_LABEL[ov]}")
     fig.legend(h, lab, loc="upper center", ncol=5, bbox_to_anchor=(0.5, 1.10))
     fig.tight_layout()
-    save(fig, out, "speedup_after")
+    save(fig, out, "speedup_opt_moment")
 
 
 def configs(a):
     rows = []
-    for code in ("before", "after"):
+    for code in ("before", "opt_moment"):
         for b in BUILD_ORDER:
             for ov in ("overlap", "no_overlap"):
                 if len(a[(a.code == code) & (a.build == b) & (a.overlap == ov)]):
@@ -266,7 +266,7 @@ def plot_largest(a, out):
             r = r.iloc[0]
             y = len(cfgs) - 1 - i
             c = BUILD_COLOR[b]
-            solid = code == "after"
+            solid = code == "opt_moment"
             hatch = None if ov == "overlap" else "///"
             # hatch lines take the edge colour: white on filled bars, then redraw the outline
             ax.barh(y, r["mean"], height=0.72, color=c if solid else SURFACE,
@@ -282,7 +282,7 @@ def plot_largest(a, out):
         ax.set_xlabel("ms per cycle (lower is better)")
     axes[0].set_yticks(range(len(cfgs)))
     axes[0].set_yticklabels([f"{c}  {BUILD_LABEL[b]}  {OVERLAP_LABEL[o]}" for c, b, o in reversed(cfgs)])
-    fig.text(0.5, -0.03, "filled = after, outlined = before; hatched = overlap OFF; whiskers = fastest/slowest repeat",
+    fig.text(0.5, -0.03, "filled = opt_moment, outlined = before; hatched = overlap OFF; whiskers = fastest/slowest repeat",
              ha="center", color=TEXT2, fontsize=9)
     fig.tight_layout()
     save(fig, out, "largest_run")

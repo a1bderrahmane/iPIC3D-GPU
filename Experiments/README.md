@@ -116,36 +116,9 @@ curl -LO https://get.perfetto.dev/trace_processor && chmod +x trace_processor
 
 ## 5. On another machine
 
-### From git (branch `solver-opt-experiments`)
+**Dardel:** a ready machine file exists (`machines/dardel.sh`, `machines/dardel.env.sh`); follow `HANDOFF_DARDEL.md`.
+The whole analysis is one command: `tools/analyze_all.sh [--out DIR --machine NAME]`.
 
-```bash
-git clone -b solver-opt-experiments https://github.com/a1bderrahmane/iPIC3D-GPU.git
-cd iPIC3D-GPU
-git fetch origin solver-opt solver-opt-base    # the two code versions compared
-cd Experiments
-tools/make_sources.sh ..                       # sources/before.tar.gz, sources/after.tar.gz
-```
-
-The code versions are the commits in `common.sh` (`before` = branch
-`solver-opt-base`, `after` = branch `solver-opt`), not the checked-out tree.
-Then follow steps 2-5 below.
-
-### NVIDIA machine
-
-In `machines/<name>.sh`:
-
-```bash
-EXP_CMAKE_ARGS="-DHIP_ON=OFF -DCMAKE_CUDA_ARCHITECTURES=80"   # 80 = A100, 90 = H100
-EXP_GPU_VISIBLE_VAR=CUDA_VISIBLE_DEVICES
-EXP_PROFILER=nsys
-```
-
-and load CUDA, an MPI (CUDA-aware) and NCCL in `machines/<name>.env.sh`. The
-`graph_nccl` build then uses NCCL instead of RCCL. The `after` commit
-`05d0071` includes a fix that makes the moment kernel correct with 32-lane
-NVIDIA warps; it changes nothing on AMD (64-lane wavefronts).
-
-### By copying the folder
 
 1. Copy the folder (no git access needed: the code comes from `sources/*.tar.gz`).
    Leave out `builds/`, `results/` and `profiles/`.

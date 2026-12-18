@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>iPIC3D optimisation results</title>
+<meta name="claude:search" content="A written synthesis of GPU scaling runs of the iPIC3D particle-in-cell code on LUMI, comparing the code before and after a set of solver and particle-kernel optimisations. It explains each code change, where a simulation cycle spends its time, the weak and strong scaling results and how to read each plot. Laid out like a lab report with bar charts, tables and the campaign's figures.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#e9eaec,#141517);--panel:light-dark(#ffffff,#1d1f22);--ink:light-dark(#111214,#eceef0);--mute:light-dark(#55595f,#a3a8ae);--line:light-dark(#c9ccd1,#33363b);--acc:#ff4f00;--bef:light-dark(#9aa0a8,#5d636b);--aft:light-dark(#111214,#eceef0)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Geist,system-ui,sans-serif;overflow-x:clip}
+.band{padding-block:clamp(28px,4vw,56px);padding-left:max(5vw,16px);padding-right:max(5vw,16px)}
+.in{max-width:1240px;margin:0 auto}
+.alt{background:var(--panel)}
+h1{font-size:clamp(32px,4.6vw,50px);line-height:1.05;font-weight:600;margin:0 0 14px;letter-spacing:-.01em}
+h2{font-size:clamp(24px,2.8vw,32px);line-height:1.1;font-weight:600;margin:0 0 12px}
+h3{font-size:18px;margin:22px 0 6px;font-weight:600}
+p{max-width:72ch;margin:0 0 12px}
+.lede{font-size:18px;color:var(--mute);max-width:70ch}
+nav.scroll{display:flex;gap:18px;padding:12px max(5vw,16px);background:var(--ink);white-space:nowrap}
+nav a{color:var(--bg);text-decoration:none;font-size:14px;padding:10px 0}
+nav a:hover,nav a:focus-visible{color:var(--acc);outline:none}
+pre,.scroll{overflow-x:auto}code{overflow-wrap:anywhere;font-size:.92em}
+html{scroll-padding-top:20px}
+.hero{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.25fr);gap:clamp(20px,4vw,56px);align-items:start}
+@media(max-width:860px){.hero{grid-template-columns:minmax(0,1fr)}}
+.figs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px;background:var(--line);border:2px solid var(--line);margin-top:18px}
+.figs div{background:var(--bg);padding:12px 14px}
+.figs b{display:block;font-size:clamp(28px,3.4vw,40px);font-weight:600;line-height:1.1}
+.figs b.a{color:var(--acc)}
+.figs span{font-size:14px;color:var(--mute)}
+.chart{background:var(--panel);padding:18px;border:1px solid var(--line)}
+.alt .chart{background:var(--bg)}
+.row{display:grid;grid-template-columns:7.5em minmax(0,1fr);gap:10px;align-items:center;margin:4px 0}
+.row .lab{font-size:14px}
+.bar{height:20px;position:relative}
+.bar i{display:block;height:100%}
+.bar em{position:absolute;top:0;font-style:normal;font-size:13px;line-height:20px;padding-left:6px;white-space:nowrap}
+.grp{margin-bottom:14px}
+.grp h4{margin:0 0 4px;font-size:15px;font-weight:600}
+.key{display:flex;flex-wrap:wrap;gap:14px;font-size:13px;color:var(--mute);margin-bottom:10px}
+.key i{display:inline-block;width:12px;height:12px;vertical-align:-1px;margin-right:5px}
+table{border-collapse:collapse;width:100%;font-size:15px}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-weight:600;font-size:14px;color:var(--mute)}
+td.n,th.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.good{color:var(--acc);font-weight:600}
+.changes{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:2px;background:var(--line);border:2px solid var(--line)}
+.changes article{background:var(--panel);padding:16px 18px}
+.changes h3{margin-top:0}
+.changes p{font-size:15px}
+.tag{font-size:13px;color:var(--mute);margin:0 0 6px}
+.stack3{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:20px}
+.ph{display:flex;height:26px;margin:3px 0}
+.ph i{display:block;height:100%}
+.note{border-left:3px solid var(--acc);padding:4px 0 4px 14px;margin:14px 0;max-width:76ch}
+figure{margin:18px 0}
+figure img{max-width:100%;display:block;background:#fff;border:1px solid var(--line)}
+figcaption{font-size:14px;color:var(--mute);margin-top:6px;max-width:90ch}
+ul,ol{padding-left:1.2em;max-width:76ch}li{margin:4px 0}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:28px}
+@media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:8em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;white-space:normal;color:var(--mute)}.stack td:empty{display:none}}
+</style>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+
+<header class="band">
+<div class="in hero">
+<div>
+<h1>The optimised code halves the cycle time at every node count</h1>
+<p class="lede">iPIC3D on LUMI-G, GEM reconnection set-up, 1 to 64 nodes (8 GPUs per node). Branch <code>solver-opt</code> (<code>22c9ca8</code> = <code>83f371e</code> + a register-spill fix, “opt_moment”) against the earlier campaign’s baseline (<code>4f027bf</code>, “before”). Both versions use the same inputs, builds and job scripts; the opt_moment runs are separate jobs from the before runs.</p>
+<div class="figs">
+<div><b class="a">−50%</b><span>weak 1x: 565 → 280 ms per cycle (1 node, graphs + MPI)</span></div>
+<div><b class="a">−46%</b><span>weak 2x: 582 → 312 ms per cycle</span></div>
+<div><b>~98%</b><span>weak-scaling efficiency at 64 nodes, before and opt_moment alike</span></div>
+<div><b>79%</b><span>strong efficiency 8→64 nodes with opt_moment (87% before): faster, but the fixed costs weigh more</span></div>
+</div>
+</div>
+<div class="chart">
+<div class="key"><span><i style="background:var(--bef)"></i>before</span><span><i style="background:var(--acc)"></i>opt_moment</span><span>ms per cycle, graphs + MPI halo</span></div>
+<div id="hero"></div>
+</div>
+</div>
+</header>
+
+<nav class="scroll" aria-label="Sections">
+<a href="#setup">What was run</a><a href="#changes">Code changes</a><a href="#phases">Where the time went</a><a href="#solver">Solver timers</a><a href="#scaling">Scaling</a><a href="#builds">Build variants</a><a href="#figures">Reading the plots</a><a href="#next">Traces</a>
+</nav>
+
+<section class="band" id="setup">
+<div class="in">
+<h2>What was run: 2 versions × 3 builds × 4 set-ups</h2>
+<p>264 runs (132 configurations × 2 repeats), 100 cycles each, no output to disk. All finished. The timings below are means over cycles 6–100 (the first 5 are warm-up) and over the two repeats.</p>
+<div class="scroll">
+<table class="stack">
+<thead><tr><th>Element</th><th>Values</th><th>Why it matters</th></tr></thead>
+<tbody>
+<tr><td>Versions</td><td><b>before</b> = <code>4f027bf</code> (8587373 + Dardel patch, the code of the earlier campaigns). <b>opt_moment</b> = <code>22c9ca8</code>, branch <code>solver-opt</code>: the combined commit <code>83f371e</code> plus <code>__launch_bounds__(256)</code> on the moment kernel. The first optimised campaign (<code>83f371e</code> alone, with register spills) is archived in <code>results/_superseded_83f371e/</code>.</td><td>The only thing that changes between the paired bars.</td></tr>
+<tr><td>Builds</td><td><b>Graphs, MPI halo</b> (<code>graph_no_nccl</code>), <b>Graphs, RCCL halo</b> (<code>graph_nccl</code>), <b>No graphs, MPI halo</b> (<code>no_graph_no_nccl</code>). All with <code>GPU_SOLVER=ON</code>, <code>HALO_OVERLAP=ON</code>, Release.</td><td>Checks the gains hold whatever launch and communication path is used. RCCL needs graphs, so there is no no-graph RCCL build.</td></tr>
+<tr><td>weak_1x</td><td>64³ cells per GPU, 4 species × 448 particles per cell (7×8×8). 1–64 nodes.</td><td>Work per GPU fixed: ideal is a flat line.</td></tr>
+<tr><td>weak_2x</td><td>64×128×64 cells per GPU (nyc ×2), 224 particles per cell: same particles per GPU, twice the field cells.</td><td>Shifts weight from particles to the field solver.</td></tr>
+<tr><td>strong_1x</td><td>256³ global mesh, 448 per cell, 8–64 nodes (64³ down to 32³ cells per GPU).</td><td>Fixed problem: ideal is time halving with each doubling of nodes.</td></tr>
+<tr><td>strong_2x</td><td>256×512×256 global mesh, 224 per cell.</td><td>Same, with more field work.</td></tr>
+<tr><td>Machine</td><td>LUMI-G: 4× MI250X = 8 GCDs per node, one rank per GCD, 6 cores per rank bound to the nearest CCD. ROCm 6.4.4, cray-mpich 9.0.1.</td><td>Identical for every run.</td></tr>
+</tbody>
+</table>
+</div>
+<p class="note">Each point ran twice in separate jobs; the plots show the min–max band of the two repeats. Within a run, the cycle-to-cycle standard deviation is about 15 ms before and 9 ms with opt_moment at 1x (3% of a cycle).</p>
+</div>
+</section>
+
+<section class="band alt" id="changes">
+<div class="in">
+<h2>What changed in the code: eight kernel and solver changes, one correctness fix</h2>
+<p>Commit <code>83f371e</code>, 13 files under <code>src/</code> (+826 / −412), and the one-line follow-up <code>22c9ca8</code>. The common thread: remove serialisation on the GPU (floating-point atomics that become compare-and-swap loops on gfx90a, atomics on a single address, uncoalesced memory access, one halo exchange per species). Each card says what was done, why it was slow and where to look for it in the results.</p>
+<div class="changes" id="chg"></div>
+<p class="tag" style="margin-top:12px">Opt-in switches, off in every run here: <code>IPIC3D_GMRES_LINEAR_ARNOLDI=1</code> (Arnoldi on the linear part of the operator), <code>IPIC3D_SOLVER_STREAM_PRIORITY=high</code> (measured slower), <code>IPIC3D_FIELD_DUMP</code> (field dumps to compare versions). <code>IPIC3D_HAT_BATCHED</code> is on by default.</p>
+</div>
+</section>
+
+<section class="band" id="phases">
+<div class="in">
+<h2>Where the time went: the gain is in the particle-to-grid work, not the field solver</h2>
+<p>Each cycle prints host wall-clock intervals between the calls of the main loop (<code>iPIC3D.cpp</code>, <code>Timing::recordCycle</code>). Because GPU work is asynchronous, an interval measures how long the host waited there, which can include kernels launched earlier.</p>
+<div class="key"><span><i style="background:#2a6fdb"></i>B (includes waiting for moment kernels)</span><span><i style="background:#f07a2c"></i>exchange + sort + moments</span><span><i style="background:#13a88a"></i>mover</span><span><i style="background:#e7a300"></i>field (E, GMRES)</span><span><i style="background:#e889b3"></i>moments await</span></div>
+<div class="stack3" id="phs"></div>
+<p class="tag">Graphs + MPI halo build. Weak set-ups at 1 node, strong at 64 nodes. Bar length is to scale within each set-up.</p>
+
+<div class="scroll" style="margin-top:20px">
+<table class="stack">
+<thead><tr><th>Phase (stdout name)</th><th>What it measures</th><th class="n">weak 1x, before → opt_moment</th><th>Reading</th></tr></thead>
+<tbody id="phtab"></tbody>
+</table>
+</div>
+
+<div class="note"><b>Why “B” is the biggest bar.</b> The solver-function timer of CalculateB (which first synchronises its stream, then times the work) is only 4–8 ms, yet the “B” interval is 80–330 ms. So almost all of “B” is the host waiting, at the first stream synchronisation inside CalculateB, for GPU work queued earlier in the cycle: the particle moment kernels launched by the exchange/sort step share hardware queues with the solver stream. The kernel traces confirm it: at weak 1x, 1 node, the moment kernels cover 302 ms of GPU wall time per cycle before and 75 ms with opt_moment, and “B” drops by the same amount (322 → 83 ms).</div>
+
+<h3>Why the 2x set-ups gain a little less (−46% instead of −50%)</h3>
+<p>In the 2x set-ups each GPU has the same particles but twice the cells, so 224 particles per cell instead of 448. The new moment kernel runs one wavefront per cell and does its reduction and atomic writes once per cell, so that part doubles: the moment kernels take 93 ms per cycle at 2x against 75 ms at 1x. The field solver also does twice the work (field 22.5 → 14.7 ms rather than 12.1 → 8.1 ms). “B” drops by 232 ms instead of 240 ms. With the first optimised version (<code>83f371e</code>) the gap was much larger (−22% vs −35%): its register spills sat mostly in the per-cell reduction, so they cost twice as much at 2x (see the launch-bounds card).</p>
+</div>
+</section>
+
+<section class="band alt" id="solver">
+<div class="in">
+<h2>Solver timers: every field function is faster, CalculateB by about 3×</h2>
+<p>Per-rank timers (<code>*_timing_rank*.csv</code>) bracket each function with a full <code>cudaStreamSynchronize</code> at both ends and a host clock, mean over all ranks. Unlike the phases, they measure the function alone. Graphs + MPI halo build.</p>
+<div class="scroll">
+<table class="stack">
+<thead><tr><th>Function</th><th>Unit</th><th class="n">weak 1x, 1 node</th><th class="n">weak 1x, 64 nodes</th><th class="n">weak 2x, 1 node</th><th>Main cause</th></tr></thead>
+<tbody id="fntab"></tbody>
+</table>
+</div>
+<p>Two things stand out. First, MaxwellImage (the GMRES operator, 6 calls per cycle) gains 10% at 1x and 22% at 2x: the coalesced stencils matter more as the mesh per GPU grows. Second, CalculateB and its node halo grow with node count in <em>before</em> (9.8 → 19.4 ms per call) and much less in <em>opt_moment</em> (3.2 → 5.7 ms): the B node-boundary exchange went from 5.1 to 1.4 ms at 64 nodes. Part of that is less contention with particle kernels, part is the smaller graph; the trace will separate the two.</p>
+<p>GMRES converges at iteration 0 on every cycle at weak 1x (both versions) and at iteration 1 on most cycles at weak 2x, so the field solve is a handful of operator applications; that is why “field” is only 2–4% of a cycle.</p>
+</div>
+</section>
+
+<section class="band" id="scaling">
+<div class="in">
+<h2>Scaling: weak scaling stays near-perfect, strong efficiency drops because the scalable part got faster</h2>
+<div class="two">
+<div>
+<h3>Weak scaling (efficiency = T(1 node) / T(N nodes))</h3>
+<div id="weff"></div>
+<p>From 1 to 64 nodes the cycle grows by only 5–15 ms in both versions. The cost of more nodes (halo exchanges, the GMRES global reductions) is small and nearly unchanged by the optimisations, so efficiency stays at 97–98%.</p>
+</div>
+<div>
+<h3>Strong scaling (efficiency = speedup / ideal, from 8 nodes)</h3>
+<div id="seff"></div>
+<p>At strong_1x the <em>opt_moment</em> efficiency at 64 nodes is lower (79% vs 87%) even though it is faster at every point (44.6 vs 82.0 ms). The optimisations removed time from the parts that shrink with more GPUs (particle and moment work). What stays roughly fixed per cycle (field solve ~6 ms, moments await ~3 ms, latency of halos and reductions) is now a larger share: at 64 nodes field + moments await are 20% of the opt_moment cycle against 14% before. This is the classic Amdahl effect of optimising the parallel part, not a regression. Strong_2x shows the same (77% vs 84%).</p>
+</div>
+</div>
+<div class="note">Gain shrinks slightly with node count in strong_1x: −51% at 8 nodes, −46% at 64. The particle work per GPU falls 8× (64³ → 32³ cells per GPU) while the fixed costs do not, so the optimised part is a smaller share of the cycle.</div>
+</div>
+</section>
+
+<section class="band alt" id="builds">
+<div class="in">
+<h2>Build variants: graphs and RCCL change little at these sizes</h2>
+<p>In <em>opt_moment</em>, the three builds are within 1–2% of one another in weak scaling (280–286 ms at 1 node, 285–288 ms at 64). The gain from the code changes is the same in all three (−50 to −51% at 1x, −46 to −47% at 2x), which shows it comes from the kernels, not from the launch or communication path.</p>
+<ul>
+<li><b>Graphs vs no graphs:</b> graphs save 0–3 ms per cycle in weak 1x (launch overhead). The gap is small because the cycle is dominated by long kernels, not launches.</li>
+<li><b>RCCL vs MPI halo:</b> equal up to 32 nodes. At 64 nodes in strong scaling RCCL is slower (strong_1x 46.8 vs 44.6 ms; strong_2x 54.1 vs 50.8 ms), when halos are small and latency dominates. RCCL runs also show the longest initialisation (up to 140 s before, 115 s with opt_moment at 64 nodes weak), see the total-time plot.</li>
+<li><b>Variability:</b> the per-cycle spread dropped from ~15 ms to ~9 ms at 1x. The two repeats of a point agree within about 1%.</li>
+</ul>
+</div>
+</section>
+
+<section class="band" id="figures">
+<div class="in">
+<h2>Reading the plots in <code>results/main/plots/</code></h2>
+<p>Colour = build (blue graphs + MPI, orange graphs + RCCL, green no graphs + MPI). Solid line with filled markers = opt_moment; dashed with hollow markers = before. Bands are min–max over the two repeats.</p>
+<div id="figs"></div>
+</div>
+</section>
+
+<section class="band alt" id="next">
+<div class="in">
+<h2>What the traces showed</h2>
+<p>From <code>profiles/</code>: rocprofv3 kernel traces of rank 0, weak 1x, 1 node, graphs + MPI halo, wall-clock GPU time per cycle (overlapping kernels counted once; <code>analysis/gpu_breakdown.py</code>).</p>
+<div class="scroll">
+<table class="stack">
+<thead><tr><th>GPU work</th><th class="n">before</th><th class="n">opt_moment</th><th>Reading</th></tr></thead>
+<tbody>
+<tr><td>cycle</td><td class="n">555</td><td class="n">281</td><td>Matches the stdout cycle time.</td></tr>
+<tr><td>moment kernels</td><td class="n">302</td><td class="n">75</td><td>“B” is this wait: it shrinks by the same amount.</td></tr>
+<tr><td>sort (all kernels)</td><td class="n">125</td><td class="n">84</td><td><code>sorted_indices</code> 55 → 13 ms; the scatter (~63 ms) is unchanged and now the biggest sort kernel.</td></tr>
+<tr><td>mover</td><td class="n">99</td><td class="n">97</td><td>Untouched; now the largest GPU item.</td></tr>
+<tr><td>field kernels</td><td class="n">9</td><td class="n">6</td><td>2% of the cycle; coalesced stencils.</td></tr>
+</tbody>
+</table>
+</div>
+<p>Hardware counters of <code>cellAwareMomentKernel</code> (per cell, one wavefront per cell): VALU instructions 8466 → 2400, LDS 6187 → 875, memory writes 521 → 2. The rewrite cut the arithmetic and cross-lane traffic, and with the launch bound nothing is spilled to scratch.</p>
+<h3>Next candidates</h3>
+<ol>
+<li><b>Mover.</b> ~97 ms of GPU time and 62 ms of host wait per cycle (22% of the opt_moment cycle at 1x), unchanged so far.</li>
+<li><b>Sort scatter.</b> <code>cell_sort_scatter_partial</code> ~63 ms per cycle, unchanged by the sort change.</li>
+<li><b>Moment kernel overlap.</b> The moment kernels share hardware queues with the solver stream; at 75 ms they no longer dominate, but they still delay CalculateB.</li>
+<li><b>Initialisation.</b> Why graph + RCCL builds start slower, and why it varies between runs.</li>
+</ol>
+<p class="tag">Sources: <code>results/main/plots/runs.csv</code> and <code>summary.md</code> (parsed by <code>analysis/plot_all.py</code>), commits <code>83f371e</code> and <code>22c9ca8</code> against <code>4f027bf</code>, Slurm jobs 24527486–24527683 (before) and 24583805–24583870 (opt_moment).</p>
+</div>
+</section>
+
+<script>
+{
+const hero=[["weak 1x, 1 node",564.7,279.7],["weak 1x, 64 nodes",579.3,284.5],["weak 2x, 1 node",581.8,311.7],["weak 2x, 64 nodes",595.2,319.8],["strong 1x, 8 nodes",572.1,282.3],["strong 1x, 64 nodes",82.0,44.6],["strong 2x, 8 nodes",586.9,313.8],["strong 2x, 64 nodes",87.6,50.8]];
+const mx=620;
+document.getElementById('hero').innerHTML=hero.map(([l,b,a])=>`<div class="grp"><h4>${l} <span class="good">${Math.round((a/b-1)*100)}%</span></h4>
+<div class="row"><span class="lab">before</span><div class="bar"><i style="width:${b/mx*100}%;background:var(--bef)"></i><em style="left:${b/mx*100}%">${b}</em></div></div>
+<div class="row"><span class="lab">opt_moment</span><div class="bar"><i style="width:${a/mx*100}%;background:var(--acc)"></i><em style="left:${a/mx*100}%">${a}</em></div></div></div>`).join('');
+
+const chg=[
+["Moment kernel: accumulate per lane, reduce once per cell","momentKernel.cu, cellAwareMomentKernel",
+"Before, each 64-particle batch was reduced across the wavefront and lane 0 alone issued 80 atomic adds (10 moments × 8 nodes). At 448 particles per cell that is 7 batches and 560 serial atomics per cell, and FP64 atomicAdd on gfx90a compiles to a compare-and-swap loop. After, each lane sums its own particles over the whole cell in registers (two passes of 5 moments, 40 doubles per lane), one butterfly reduction leaves all sums in all lanes, and 40 lanes write 40 results at once with hardware FP64 atomics.",
+"The largest gain: moment kernels 302 → 75 ms of GPU time per cycle at weak 1x, “B” phase 322 → 83 ms."],
+["Moment kernel: <code>__launch_bounds__(256)</code> removes register spills","momentKernel.cu, commit 22c9ca8",
+"The kernel is launched with 256 threads per block, but without a bound the compiler assumed up to 1024 and capped it at 128 VGPRs per lane. The 40 per-lane accumulators did not fit: 62 registers spilled to scratch (252 bytes per lane), with 12 scratch loads per particle-loop iteration and ~93 loads/stores per reduction pass. With the bound the kernel uses 189 VGPRs and no scratch; occupancy drops from 4 to 2 waves per SIMD, which the kernel does not need. Memory writes per cell fall from 99 to 2 (SQ_INSTS_VMEM_WR); VALU and LDS counts are unchanged.",
+"Moment kernel 158 → 73 ms per call (1x) and 236 → 91 ms (2x); cycle −24% (1x) and −31% (2x) on top of 83f371e, at every node count and build. Results identical."],
+["Cell sort: warp-aggregated fetch-and-add","cellSortKernel.cu",
+"Particles are nearly sorted from the previous cycle, so a wavefront often holds 1–2 cells, and 64 lanes did atomicAdd on the same counter one after another. Now the lanes that share a cell elect a leader that adds the group size once; each lane gets base + its rank in the group. Same set of slots, fewer atomics.",
+"Sort kernel <code>sorted_indices</code> 55 → 13 ms per cycle; exchange + sort + moments 161 → 121 ms at weak 1x."],
+["GMRES dot products and norms: two-pass, no atomics","GPUBlas.cu",
+"Up to 1024 blocks did atomicAdd(double) onto one address (CAS loop, ~300 µs for a 0.8 M-element norm against ~16 µs for an element-wise kernel), plus a memset before each. Now pass 1 writes one partial per block, pass 2 sums them. The batched Arnoldi dot+norm is templated on batch size so its 22 accumulators stay in registers (it used to spill). Results are bitwise reproducible run to run.",
+"MaxwellImage/field: field phase 12.1 → 8.1 ms at weak 1x."],
+["Stencil and physics kernels: k-fastest thread mapping","GPUStencils.cu, GPUPhysicsKernels.cu, GPUMaxwellLocal.cu",
+"Arrays are [i][j][k] with k contiguous, but threadIdx.x walked i (stride ny·nz), so every lane of a wavefront touched a different cache line. Blocks changed from 8×8×4 to 1×8×32 with threadIdx.x on k: a wavefront now reads two contiguous rows of 32 doubles. Each thread computes the same point, so results are unchanged.",
+"MaxwellImage per call −10% (1x) and −22% (2x); CalculateB."],
+["Hat functions: one halo exchange for all species","EMfields3DGraph.cpp, IPIC3D_HAT_BATCHED",
+"Before, per species: div(P) → scratch, halo exchange of 3 fields, interpolate, accumulate; 4 species meant 4 serialised exchanges. Now all div(P) are computed first into separate buffers, exchanged in one round of 3×4 fields, then summed in the same species order (same arithmetic). Graph + HALO_OVERLAP builds only.",
+"Hat functions 4.8 → 3.0 ms per cycle (1x), 7.7 → 4.0 (2x)."],
+["Image tail graph rebuilt when its output changes","EMfields3DGraph.cpp",
+"The last graph of MaxwellImage had the output pointer d_im baked in at capture. It is now rebuilt if MaxwellImage is called with a different d_im, which also allows a linear-only variant for the opt-in Arnoldi mode.",
+"Robustness; no measurable time effect expected."],
+["Correctness fix: CalculateB on Y walls in graph builds","EMfields3DGPU.cpp, EMfields3DGraph.cpp",
+"The graph path interpolated B from centres to nodes over the plain interior box while the boundary fix-ups were still rewriting the GEM Y-wall layers, so node rows j=3 and nyn−4 of Bx and Bz were stale. Graph and eager paths now share one function (gpuBSafeBoxes) that excludes those nodes from the overlapped part.",
+"The before graph builds gave slightly wrong B on Y walls. Their timings are still comparable, but their fields are not the reference."]
+];
+document.getElementById('chg').innerHTML=chg.map(([t,f,w,s])=>`<article><h3>${t}</h3><p class="tag">${f}</p><p>${w}</p><p><b>Shows up as:</b> ${s}</p></article>`).join('');
+
+const cols={B:"#2a6fdb",ex:"#f07a2c",mv:"#13a88a",fd:"#e7a300",ma:"#e889b3"};
+const ph=[["weak 1x, 1 node",{B:322.4,ex:160.6,mv:62.0,fd:12.1,ma:6.1},{B:82.8,ex:121.4,mv:62.1,fd:8.1,ma:4.4}],
+["weak 2x, 1 node",{B:334.4,ex:152.0,mv:62.1,fd:22.5,ma:9.7},{B:102.6,ex:125.4,mv:62.1,fd:14.7,ma:6.1}],
+["strong 1x, 64 nodes",{B:41.5,ex:16.1,mv:12.8,fd:7.0,ma:4.4},{B:11.6,ex:11.3,mv:12.5,fd:5.7,ma:3.4}]];
+const seg=o=>{const t=Object.values(o).reduce((a,b)=>a+b,0);return[t,Object.entries(o).map(([k,v])=>`<i title="${k} ${v} ms" style="width:${v}px;flex:${v} 0 0;background:${cols[k]}"></i>`).join('')]};
+document.getElementById('phs').innerHTML=ph.map(([l,b,a])=>{const[tb,sb]=seg(b),[ta,sa]=seg(a);return `<div><h4 style="margin:0 0 4px">${l}</h4>
+<div class="row"><span class="lab">before ${tb.toFixed(0)}</span><div class="ph" style="width:100%">${sb}</div></div>
+<div class="row"><span class="lab">opt_moment ${ta.toFixed(0)}</span><div class="ph" style="width:${ta/tb*100}%">${sa}</div></div></div>`}).join('');
+
+const phtab=[["field","CalculateField: E-field GMRES solve (host waits for it)","12.1 → 8.1","Small; faster BLAS reductions and stencils."],
+["mover+out","Launching the particle mover (and output, off here)","62.0 → 62.1","Untouched: the mover was not changed."],
+["exchange+sort+moments","Waiting for the mover, particle exchange between ranks, cell sort, launch of moments","160.6 → 121.4","−39 ms: warp-aggregated sort (sorted_indices 55 → 13 ms on the GPU)."],
+["B","CalculateB, including the wait at its first stream sync for earlier GPU work","322.4 → 82.8","−240 ms: the moment kernel rewrite and spill fix (see note)."],
+["momentsAwait","Moment copies, ghost moments, derived quantities","6.1 → 4.4","Small."],
+["sort, da_wait, outCopy","Diagnostics sort, analysis wait, output copy","< 1 ms","Off in these runs."]];
+document.getElementById('phtab').innerHTML=phtab.map(r=>`<tr><td><code>${r[0]}</code></td><td>${r[1]}</td><td class="n">${r[2]}</td><td>${r[3]}</td></tr>`).join('');
+
+const fn=[["MaxwellImage","ms per call (6 per cycle)","0.93 → 0.84","1.02 → 0.92","1.67 → 1.31","Coalesced stencils, two-pass reductions"],
+["CalculateB","ms per call","9.8 → 3.2","19.4 → 5.7","6.4 → 5.2","Coalesced stencils, less waiting behind particle kernels"],
+["Hat functions","ms per cycle","4.8 → 3.0","5.4 → 3.3","7.7 → 4.0","One batched halo exchange for 4 species"],
+["Node BC halo of B","ms per call","0.50 → 0.26","5.08 → 1.44","0.41 → 0.37","Grows with nodes; less contention in opt_moment"],
+["field (stdout)","ms per cycle","12.1 → 8.1","14.4 → 9.8","22.5 → 14.7","Sum of the E solve"]];
+document.getElementById('fntab').innerHTML=fn.map(r=>`<tr><td>${r[0]}</td><td>${r[1]}</td><td class="n">${r[2]}</td><td class="n">${r[3]}</td><td class="n">${r[4]}</td><td>${r[5]}</td></tr>`).join('');
+
+const eff=(id,rows,lo)=>document.getElementById(id).innerHTML=rows.map(([l,b,a])=>`<div class="grp"><h4>${l}</h4>
+<div class="row"><span class="lab">before ${b}%</span><div class="bar"><i style="width:${(b-lo)/(100-lo)*100}%;background:var(--bef)"></i></div></div>
+<div class="row"><span class="lab">opt_moment ${a}%</span><div class="bar"><i style="width:${(a-lo)/(100-lo)*100}%;background:var(--acc)"></i></div></div></div>`).join('')+`<p class="tag">Bars start at ${lo}%. Graphs + MPI halo unless named.</p>`;
+eff('weff',[["weak 1x, 64 nodes",97.5,98.3],["weak 2x, 64 nodes",97.8,97.5]],70);
+eff('seff',[["strong 1x, 64 nodes",87.2,79.1],["strong 1x, 64 nodes, RCCL",85.6,76.0],["strong 2x, 64 nodes",83.7,77.2]],70);
+
+const figs=[["speedup_vs_before.png","Cycle time before / opt_moment for each build and node count, all four set-ups. Bars above 1 mean opt_moment is faster: about 2.0 at 1x, 1.86 at 2x, falling to 1.77–1.84 at 64 nodes strong 1x and 1.66–1.72 strong 2x."],
+["phases_weak_1x.png","Stacked phases per cycle (blue B, orange exchange + sort + moments, green mover, yellow field, pink moments await), one panel per version × build, total on top. The blue and orange parts shrink; green and yellow barely move."],
+["phases_weak_2x.png","Same for weak 2x: the blue part shrinks less, the yellow field part is about twice as large as at 1x."],
+["solver_functions_weak_1x.png","Five panels: MaxwellImage per cycle and per call, CalculateB per call, hat functions per call, field per cycle. Before (hollow, dashed) sits above opt_moment (filled) everywhere. CalculateB’s rise with node count is the B node-boundary exchange. The orange point at 1 node is the RCCL build, whose first graph launches inflate the mean."],
+["weak_scaling.png","Time per cycle and weak efficiency against nodes, 1x and 2x side by side. Flat lines mean good weak scaling; the gap between dashed and solid lines is the gain."],
+["strong_scaling.png","Top: time per cycle (log scale), middle: speedup against 8 nodes with the ideal line, bottom: parallel efficiency. After lines run parallel to before but lower; their efficiency at 64 nodes is a little lower for the Amdahl reason above."],
+["total_time.png","Whole-run wall time: cycle loop plus initialisation. Initialisation (10–140 s) is larger than the 100-cycle loop at 1x and is not touched by these changes; its variation is mostly build and file-system dependent."]];
+document.getElementById('figs').innerHTML=figs.map(([f,c])=>`<figure><img src="img/${f}" alt="${f}" loading="lazy"><figcaption><b>${f}</b> — ${c}</figcaption></figure>`).join('');
+}
+</script>
+</body>
+</html>

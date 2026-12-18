@@ -3,4 +3,11 @@ results/
 profiles/
 sources/*
 !sources/.gitkeep
+!sources/*.patch
 __pycache__/
+.scaling_cache.json
+.runs_cache.json
+plots_*/
+temp.cu
+.vscode/
+plots/**/*.png

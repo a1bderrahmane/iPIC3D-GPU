@@ -1,0 +1,66 @@
+diff -ru before/src/ipic3d/fields/EMfields3DGPU.cpp beforemk/src/ipic3d/fields/EMfields3DGPU.cpp
+--- before/src/ipic3d/fields/EMfields3DGPU.cpp	2026-12-15 13:45:37.000000000 +0200
++++ beforemk/src/ipic3d/fields/EMfields3DGPU.cpp	2026-12-18 12:51:44.000000000 +0200
+@@ -78,9 +78,11 @@
+     int rank = 0;
+     bool inited = false;
+     std::chrono::high_resolution_clock::time_point t0;
++    char markName[96];
+ 
+     GpuStageTimer(const char *label_, const char *csvStem_)
+-        : label(label_), csvStem(csvStem_) {}
++        : label(label_), csvStem(csvStem_)
++        { std::snprintf(markName, sizeof(markName), "T:%s", label_); } // beforemk: ROCTx range = timer interval
+ 
+     void init()
+     {
+@@ -96,12 +98,14 @@
+       init();
+       cudaErrChk(cudaStreamSynchronize(stream));
+       t0 = std::chrono::high_resolution_clock::now();
++      nvtxRangePush(markName); // beforemk
+     }
+     void end(cudaStream_t stream)
+     {
+       cudaErrChk(cudaStreamSynchronize(stream));
+       auto t1 = std::chrono::high_resolution_clock::now();
+       ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
++      nvtxRangePop(); // beforemk
+     }
+ 
+     ~GpuStageTimer() { report(); } // runs at program exit
+diff -ru before/src/ipic3d/fields/EMfields3DGraph.cpp beforemk/src/ipic3d/fields/EMfields3DGraph.cpp
+--- before/src/ipic3d/fields/EMfields3DGraph.cpp	2026-12-15 13:45:37.000000000 +0200
++++ beforemk/src/ipic3d/fields/EMfields3DGraph.cpp	2026-12-18 12:55:25.000000000 +0200
+@@ -53,9 +53,11 @@
+         int rank = 0;
+         bool inited = false;
+         std::chrono::high_resolution_clock::time_point t0;
++        char markName[96];
+ 
+         GpuStageTimer(const char *label_, const char *csvStem_)
+-            : label(label_), csvStem(csvStem_) {}
++            : label(label_), csvStem(csvStem_)
++            { std::snprintf(markName, sizeof(markName), "T:%s", label_); } // beforemk: ROCTx range = timer interval
+ 
+         void init()
+         {
+@@ -90,12 +92,18 @@
+             init();
+             cudaErrChk(cudaStreamSynchronize(stream));
+             t0 = std::chrono::high_resolution_clock::now();
++#ifdef CUDA_GRAPH // roctx is only included in graph builds; the no-graph build uses EMfields3DGPU.cpp
++            nvtxRangePush(markName); // beforemk
++#endif
+         }
+         void end(cudaStream_t stream)
+         {
+             cudaErrChk(cudaStreamSynchronize(stream));
+             auto t1 = std::chrono::high_resolution_clock::now();
+             ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
++#ifdef CUDA_GRAPH
++            nvtxRangePop(); // beforemk
++#endif
+         }
+ 
+         ~GpuStageTimer() { report(); } // runs at program exit

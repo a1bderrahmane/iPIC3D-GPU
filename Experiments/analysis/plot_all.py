@@ -11,12 +11,12 @@ holds campaign folders (for example the earlier share/scaling/weak campaigns)
 as one more "version" called LABEL.
 
 Writes to <root>/plots (or --out):
-  weak_scaling.png/.pdf       time per cycle + weak efficiency, 1x | 2x
-  strong_scaling.png/.pdf     time per cycle + speedup + efficiency, 1x | 2x
-  speedup_vs_<base>.png/.pdf  per build: cycle time of <base> / each version
-  total_time.png/.pdf         whole-run wall time (init + cycle loop)
-  solver_functions_<setup>.png/.pdf   MaxwellImage, CalculateB, Hat functions, field solve
-  phases_<setup>.png/.pdf     where a cycle goes (stacked phases) per version x build
+  weak_scaling.png       time per cycle + weak efficiency, 1x | 2x
+  strong_scaling.png     time per cycle + speedup + efficiency, 1x | 2x
+  speedup_vs_<base>.png  per build: cycle time of <base> / each version
+  total_time.png         whole-run wall time (init + cycle loop)
+  solver_functions_<setup>.png   MaxwellImage, CalculateB, Hat functions, field solve
+  phases_<setup>.png     where a cycle goes (stacked phases) per version x build
   runs.csv                    one row per run (everything parsed)
   summary.md                  tables: cycle time per N, version vs base
 """
@@ -73,11 +73,23 @@ def color_of(build: str, builds: list[str]) -> str:
     return PALETTE[order.index(build) % len(PALETTE)]
 
 
-NAMED_STYLE = {"after": ("-", "o", True), "before": ("--", "o", False)}
+NAMED_STYLE = {"opt_moment": ("-", "o", True), "before": ("--", "o", False)}
+
+# Display name of a version folder. The data stays in after/ (scaling.sh and profile.sh
+# write there); the plots call that code opt_moment (commit 22c9ca8). after_overlap etc.
+# become opt_moment_overlap etc.
+VERSION_RENAME = {"after": "opt_moment"}
+
+
+def display_version(v: str) -> str:
+    for old, new in VERSION_RENAME.items():
+        if v == old or v.startswith(old + "_"):
+            return new + v[len(old):]
+    return v
 
 
 def style_of(version: str, versions: list[str]):
-    """after: solid, filled markers; before: dashed, hollow; any other version: next free style."""
+    """opt_moment: solid, filled markers; before: dashed, hollow; any other version: next free style."""
     if version in NAMED_STYLE:
         return NAMED_STYLE[version]
     others = [v for v in versions if v not in NAMED_STYLE]
@@ -129,7 +141,7 @@ def titled_legend(fig, handles, title, ncol=None):
 
 
 def save(fig, out: Path, name: str):
-    for ext in ("png", "pdf"):
+    for ext in ("png",):
         fig.savefig(out / f"{name}.{ext}")
     plt.close(fig)
     print(f"  {name}.png")
@@ -478,7 +490,7 @@ def main():
     ap.add_argument("--add", action="append", default=[], metavar="LABEL=DIR",
                     help="extra folder of campaign folders, shown as version LABEL")
     ap.add_argument("--out", help="output folder (default <root>/plots)")
-    ap.add_argument("--versions", help="comma list, sets order (default: all found; 'before' and 'after' first)")
+    ap.add_argument("--versions", help="comma list, sets order (default: all found; 'before' and 'opt_moment' first; folder names or display names)")
     ap.add_argument("--builds", help="comma list (default: all found)")
     ap.add_argument("--base", default="before", help="version the others are compared to (default before)")
     ap.add_argument("--warmup", type=int, default=5, help="cycles skipped at the start of each run (default 5)")
@@ -492,9 +504,12 @@ def main():
     rows = ipic3d_runs.collect(sources, warmup=a.warmup, cache_file=root / ".runs_cache.json")
     if not rows:
         sys.exit(f"no runs found under {root}")
+    for r in rows:
+        r["version"] = display_version(r["version"])
+    a.base = display_version(a.base)
     found_v = list(dict.fromkeys(r["version"] for r in rows))
-    versions = a.versions.split(",") if a.versions else (
-        [v for v in ("before", "after") if v in found_v] + [v for v in found_v if v not in ("before", "after")])
+    versions = [display_version(v) for v in a.versions.split(",")] if a.versions else (
+        [v for v in ("before", "opt_moment") if v in found_v] + [v for v in found_v if v not in ("before", "opt_moment")])
     found_b = list(dict.fromkeys(r["build"] for r in rows))
     builds = a.builds.split(",") if a.builds else [b for b in BUILD_ORDER if b in found_b] + [
         b for b in found_b if b not in BUILD_ORDER]

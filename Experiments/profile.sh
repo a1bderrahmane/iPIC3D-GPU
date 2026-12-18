@@ -23,6 +23,7 @@ usage() {
   --cycles N        cycles per profiled run                         (default 20)
   --ranks LIST      ranks to trace: comma list or "all"             (default 0)
   --level L         kernels: kernel + memcpy + ROCTx markers        (default)
+                    pmc:     hardware counters (EXP_PMC_COUNTERS) for kernels matching EXP_PMC_KERNEL
                     full:    + HIP runtime API (+ RCCL for *_nccl builds); bigger traces
 EOF
 }
@@ -43,6 +44,9 @@ done
 case $EXP_PROFILER:$level in
 	rocprofv3:kernels) args="--kernel-trace --memory-copy-trace --marker-trace --stats --output-format pftrace csv" ;;
 	rocprofv3:full)    args="--kernel-trace --memory-copy-trace --marker-trace --hip-runtime-trace --stats --output-format pftrace csv" ;;
+	# Hardware counters for selected kernels only. Counter collection serializes
+	# kernel dispatches, so kernel durations from these runs are not representative.
+	rocprofv3:pmc)     args="--kernel-include-regex ${EXP_PMC_KERNEL:-cellAwareMoment} --pmc ${EXP_PMC_COUNTERS:-SQ_WAVES SQ_INSTS_VALU SQ_INSTS_LDS SQ_INSTS_VMEM_WR} --output-format csv" ;;
 	nsys:*)            args="--trace=cuda,nvtx,mpi --force-overwrite=true" ;;
 	*) echo "unknown --level $level for profiler $EXP_PROFILER" >&2; exit 2 ;;
 esac

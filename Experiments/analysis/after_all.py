@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Only the optimised ("after") code: every build x halo-overlap setting side by side.
+"""Only the optimised code (opt_moment, data folders after_*): every build x halo-overlap setting side by side.
 
   python3 analysis/after_all.py results/after_only/detail/runs.csv --out results/after_only
 
@@ -8,10 +8,10 @@ after_overlap/ and after_no_overlap/). Five configurations:
 Graphs+MPI ON/OFF, Graphs+RCCL ON (RCCL needs overlap), No graphs+MPI ON/OFF.
 
 Writes:
-  cycle_time.png/.pdf    top: ms per cycle; bottom: % vs the reference configuration
-  efficiency.png/.pdf    weak efficiency (vs 1 node) / strong parallel efficiency (vs 8 nodes)
+  cycle_time.png    top: ms per cycle; bottom: % vs the reference configuration
+  efficiency.png    weak efficiency (vs 1 node) / strong parallel efficiency (vs 8 nodes)
   smallest_largest.png   every configuration as bars, at the smallest and largest node count
-  summary_after.md       tables, with % vs the reference
+  summary_opt_moment.md       tables, with % vs the reference
 Colour = build, solid line + filled circle = overlap ON, dashed + hollow square/diamond = overlap OFF.
 Shaded bands / whiskers span the fastest to the slowest repeat.
 """
@@ -110,7 +110,7 @@ def plot_cycle_time(a, cfgs, out):
         dx.set_xlabel("Nodes (8 GPUs each)")
     axes[0][0].set_ylabel("ms per cycle (log for strong)")
     axes[1][0].set_ylabel(f"% vs {BUILD_LABEL[REF[0]]}, ON\n(above 0 = slower)")
-    fig.suptitle("After the optimisations: every build and overlap setting", y=0.995, fontweight="bold")
+    fig.suptitle("opt_moment: every build and overlap setting", y=0.995, fontweight="bold")
     legend(fig, cfgs, 0.965)
     fig.tight_layout(rect=(0, 0, 1, 0.925))
     save(fig, out, "cycle_time")
@@ -175,7 +175,7 @@ def plot_bars(a, cfgs, out):
 
 
 def summary(a, cfgs, out):
-    lines = ["# After the optimisations: mean ms per cycle", "",
+    lines = ["# opt_moment: mean ms per cycle", "",
              f"In brackets: change vs `{cfg_label(*REF)}` at the same node count.", ""]
     for setup in SETUPS:
         sub = a[a.setup == setup]
@@ -196,8 +196,8 @@ def summary(a, cfgs, out):
                 cells.append(t)
             lines.append(f"| {BUILD_LABEL[b]} | {OV_LABEL[o]} | " + " | ".join(cells) + " |")
         lines.append("")
-    (out / "summary_after.md").write_text("\n".join(lines))
-    print("  summary_after.md")
+    (out / "summary_opt_moment.md").write_text("\n".join(lines))
+    print("  summary_opt_moment.md")
 
 
 def main():
@@ -207,7 +207,7 @@ def main():
     args = p.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     a = load(args.runs_csv)
-    a = a[a.code == "after"]
+    a = a[a.code == "opt_moment"]
     cfgs = configs(a)
     print(f"{len(a)} points, {len(cfgs)} configurations -> {args.out}")
     plot_cycle_time(a, cfgs, args.out)

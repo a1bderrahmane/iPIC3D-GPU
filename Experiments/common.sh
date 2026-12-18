@@ -6,7 +6,9 @@ export EXP_ROOT
 
 # ---------------------------------------------------------------- machine
 if [[ -z ${EXP_MACHINE:-} ]]; then
-	if [[ -d /appl/lumi ]]; then EXP_MACHINE=lumi; else
+	if [[ -d /appl/lumi ]]; then EXP_MACHINE=lumi
+	elif [[ -d /cfs/klemming ]]; then EXP_MACHINE=dardel
+	else
 		echo "EXP_MACHINE is not set and this is not LUMI: create machines/<name>.sh from machines/template.sh and export EXP_MACHINE=<name>" >&2
 		return 1 2>/dev/null || exit 1
 	fi
@@ -25,14 +27,18 @@ source "$EXP_ROOT/machines/$EXP_MACHINE.sh"
 # another machine.
 EXP_VERSIONS=(before after)
 declare -A EXP_COMMIT=(
-	[before]=4f027bf3a3b444b701fbf56f90c1f33a4e528932  # 8587373 + Dardel uncommitted src patch (baseline of the earlier campaigns)
-	[after]=05d00713ed41a9e25e11afbcfa0a1b5592484115   # branch solver-opt: combined optimisations + 32-lane warp fix (LUMI campaign used 83f371e: identical code on AMD)
+	[before]=4f027bf3a3b444b701fbf56f90c1f33a4e528932   # 8587373 + Dardel uncommitted src patch (baseline of the earlier campaigns)
+	# beforemk = before + sources/beforemk.patch: a ROCTx range "T:<timer label>" around each GpuStageTimer
+	# interval (MaxwellImage, CalculateB, hat functions), for trace analysis. Not in EXP_VERSIONS: pass --versions beforemk.
+	[beforemk]=4f027bf3a3b444b701fbf56f90c1f33a4e528932
+	[after]=22c9ca820bb228c06ff8792b35ebd92af822acfd    # branch solver-opt: combined solver + particle-kernel optimisations, incl. __launch_bounds__(256) on cellAwareMomentKernel (was 83f371e until 2026-12-17)
 )
 
 # Build configurations. Names match the earlier campaign folders
 # (weak_scaling_graph_nccl, ...). USE_NCCL needs CUDA_GRAPH, so there is no
 # "no_graph_nccl".
-EXP_BUILDS=(graph_nccl graph_no_nccl no_graph_no_nccl)
+# A machine file may narrow the default list with EXP_MACHINE_BUILDS (Dardel: no RCCL build).
+read -ra EXP_BUILDS <<< "${EXP_MACHINE_BUILDS:-graph_nccl graph_no_nccl no_graph_no_nccl}"
 declare -A EXP_BUILD_FLAGS=(
 	[graph_nccl]="-DCUDA_GRAPH=ON -DUSE_NCCL=ON"
 	[graph_no_nccl]="-DCUDA_GRAPH=ON -DUSE_NCCL=OFF"

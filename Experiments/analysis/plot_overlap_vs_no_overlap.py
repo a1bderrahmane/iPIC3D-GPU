@@ -1,28 +1,29 @@
 #!/usr/bin/env python3
-"""Overlap ON vs OFF, before vs after: every line easy to tell apart.
+"""Overlap ON vs OFF, before vs opt_moment: every line easy to tell apart.
 
   python3 analysis/plot_overlap_vs_no_overlap.py \
       results/main_no_overlap/plots_overlap_vs_no_overlap/runs.csv \
       --out results/main_no_overlap/plots_overlap_vs_no_overlap
 
 runs.csv is the plot_all.py output for versions before_overlap, before_no_overlap,
-after_overlap, after_no_overlap (builds graph_no_nccl, no_graph_no_nccl).
+opt_moment_overlap, opt_moment_no_overlap (builds graph_no_nccl, no_graph_no_nccl).
 
 Encoding, the same in every figure:
   colour      one distinct colour per (version, overlap, build) - 8 lines, 8 colours
-  line style  solid  = before the changes      dashed = after the changes
+  line style  solid  = before the changes      dashed = opt_moment
   marker      circle = overlap ON              triangle = overlap OFF
 So "-o-" is the baseline (before, overlap ON) and every triangle is overlap OFF.
 Because ON and OFF differ by only ~1% in most runs, every figure has a zoomed
 row that plots the difference directly. Shaded bands: fastest..slowest repeat.
 
-Writes (png + pdf): weak_scaling, strong_scaling, speedup_vs_before_overlap,
+Writes (png): weak_scaling, strong_scaling, speedup_vs_before_overlap,
 total_time, solver_functions_<setup>; phases_* and summary.md are left as made
 by plot_all.py.
 """
 from __future__ import annotations
 
 import argparse
+import re
 from pathlib import Path
 
 import matplotlib
@@ -37,19 +38,19 @@ from matplotlib.ticker import FixedLocator, FuncFormatter, NullLocator  # noqa: 
 TEXT, TEXT2, GRID, SURFACE = "#191919", "#555555", "#e6e6e6", "#ffffff"
 BUILDS = ["graph_no_nccl", "no_graph_no_nccl"]
 BUILD_LABEL = {"graph_no_nccl": "Graphs + MPI halo", "no_graph_no_nccl": "No graphs + MPI halo"}
-VERSIONS = ["before_overlap", "before_no_overlap", "after_overlap", "after_no_overlap"]
+VERSIONS = ["before_overlap", "before_no_overlap", "opt_moment_overlap", "opt_moment_no_overlap"]
 VERSION_LABEL = {"before_overlap": "before, overlap ON", "before_no_overlap": "before, overlap OFF",
-                 "after_overlap": "after, overlap ON", "after_no_overlap": "after, overlap OFF"}
+                 "opt_moment_overlap": "opt_moment, overlap ON", "opt_moment_no_overlap": "opt_moment, overlap OFF"}
 # 8 well-separated hues, all dark enough for good contrast on white
 COLOR = {
     ("before_overlap", "graph_no_nccl"): "#0b4fd1",      # strong blue
     ("before_no_overlap", "graph_no_nccl"): "#8e24aa",   # purple
-    ("after_overlap", "graph_no_nccl"): "#d00000",       # red
-    ("after_no_overlap", "graph_no_nccl"): "#f77f00",    # orange
+    ("opt_moment_overlap", "graph_no_nccl"): "#d00000",       # red
+    ("opt_moment_no_overlap", "graph_no_nccl"): "#f77f00",    # orange
     ("before_overlap", "no_graph_no_nccl"): "#00838f",   # teal
     ("before_no_overlap", "no_graph_no_nccl"): "#111111",  # black
-    ("after_overlap", "no_graph_no_nccl"): "#2e8b00",    # green
-    ("after_no_overlap", "no_graph_no_nccl"): "#e0119d",  # magenta
+    ("opt_moment_overlap", "no_graph_no_nccl"): "#2e8b00",    # green
+    ("opt_moment_no_overlap", "no_graph_no_nccl"): "#e0119d",  # magenta
 }
 SETUPS = ["weak_1x", "weak_2x", "strong_1x", "strong_2x"]
 SETUP_TITLE = {"weak_1x": "Weak 1x", "weak_2x": "Weak 2x", "strong_1x": "Strong 1x", "strong_2x": "Strong 2x"}
@@ -65,7 +66,7 @@ plt.rcParams.update({
 
 
 def code(v):
-    return v.split("_", 1)[0]
+    return re.sub(r"_(?:no_)?overlap$", "", v)
 
 
 def off(v):
@@ -116,7 +117,7 @@ def legend(fig, versions=VERSIONS, y=1.0, title=None, extra=()):
 
 
 def save(fig, out, name):
-    for ext in ("png", "pdf"):
+    for ext in ("png",):
         fig.savefig(out / f"{name}.{ext}")
     plt.close(fig)
     print(f"  {name}.png")
@@ -139,7 +140,7 @@ def sel(a, setup, b, v):
 
 
 def pct_off_vs_on(a, setup, b, c):
-    """% change of overlap OFF vs ON for code version c (before/after)."""
+    """% change of overlap OFF vs ON for code version c (before/opt_moment)."""
     on, of = sel(a, setup, b, f"{c}_overlap"), sel(a, setup, b, f"{c}_no_overlap")
     m = on.merge(of, on="nodes", suffixes=("_on", "_off"))
     return m.nodes, 100 * (m.mean_off / m.mean_on - 1), 100 * (m.lo_off / m.mean_on - 1), 100 * (m.hi_off / m.mean_on - 1)
@@ -161,7 +162,7 @@ def value_box(ax, a, setup, b, loc="upper left"):
 
 
 def pct_row(ax, a, setup, b):
-    for c in ("before", "after"):
+    for c in ("before", "opt_moment"):
         v = f"{c}_no_overlap"
         x, y, lo, hi = pct_off_vs_on(a, setup, b, c)
         line(ax, x.values, y.values, v, b, lo.values, hi.values)
@@ -215,14 +216,14 @@ def fig_scaling(d, kind, out):
     note = ("Constant work per GPU (64³ cells per GPU); lower time is better"
             if kind == "weak" else "Fixed global problem (256³ cells; 2x: 256x512x256); lower time is better")
     fig.suptitle(f"{kind.capitalize()} scaling - {note}", y=0.995, fontsize=11, color=TEXT)
-    legend(fig, y=0.925, title="line style: solid = before, dashed = after    marker: circle = overlap ON, triangle = overlap OFF")
+    legend(fig, y=0.925, title="line style: solid = before, dashed = opt_moment    marker: circle = overlap ON, triangle = overlap OFF")
     fig.subplots_adjust(top=0.895)
     save(fig, out, f"{kind}_scaling")
 
 
 def fig_speedup(d, out):
     a = agg(d, "cycle_ms")
-    others = ["before_no_overlap", "after_overlap", "after_no_overlap"]
+    others = ["before_no_overlap", "opt_moment_overlap", "opt_moment_no_overlap"]
     fig, axes = plt.subplots(2, 4, figsize=(17, 7.6), sharex="col",
                              gridspec_kw={"height_ratios": [1.3, 1], "hspace": 0.14, "wspace": 0.22})
     for j, setup in enumerate(SETUPS):
@@ -238,7 +239,7 @@ def fig_speedup(d, out):
         axes[0, j].axhline(1, color=TEXT2, lw=1.2, ls=(0, (6, 4)), zorder=1)
         axes[0, j].set_ylim(0.8, None)
         axes[0, j].set_title(SETUP_TITLE[setup], loc="left")
-        axes[1, j].set_title("zoom: after only", loc="left", fontsize=9, color=TEXT2, fontweight="normal")
+        axes[1, j].set_title("zoom: opt_moment only", loc="left", fontsize=9, color=TEXT2, fontweight="normal")
         axes[0, j].yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:.2f}x"))
         axes[1, j].yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:.3f}x"))
         nodes_axis(axes[1, j], nodes)
@@ -312,7 +313,7 @@ def fig_functions(d, out):
         for i in range(len(BUILDS)):
             axes[i, 0].set_ylabel("ms (mean over ranks)")
         fig.suptitle(f"Solver functions, {SETUP_TITLE[setup]} (first cycles excluded)", y=1.05, fontsize=11)
-        legend(fig, y=0.88, title="solid = before, dashed = after    circle = overlap ON, triangle = overlap OFF")
+        legend(fig, y=0.88, title="solid = before, dashed = opt_moment    circle = overlap ON, triangle = overlap OFF")
         fig.subplots_adjust(top=0.80)
         save(fig, out, f"solver_functions_{setup}")
 
